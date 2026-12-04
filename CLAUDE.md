@@ -405,8 +405,10 @@ See `AGENTS.md` for the full list with rationale. Headlines:
   fallback above. Title/frame matching is reserved for synthetic minimized rows,
   and requires unique evidence over a complete readable AX list before raising.
   Concrete matching reads IDs only, avoiding unrelated title/frame AX timeouts.
-  `selectedTarget` additionally requires confirmed app activation and focus of
-  the retained matched AX element. If activation restores a different sibling,
+  `selectedTarget` additionally requires confirmed app activation and focus on
+  the retained AX window or an `AXSheet` whose `AXParent` is exactly that
+  window. Excel Save and Safari file selection expose this sheet relationship.
+  If activation restores a different sibling,
   one corrective raise/main/focus is allowed only for the same retained exact-ID
   target, while its app remains active and its ID can still be read. No rematch,
   no app reactivation loop. Only an observed *other* focused window with several
@@ -419,7 +421,8 @@ See `AGENTS.md` for the full list with rationale. Headlines:
   and stale-completion guards remain in force. Synthetic rows lack concrete ID
   continuity; their unique title/frame match is a weaker documented limit.
   Regressions: `ActivationVerification/*` includes 14 overlapping untitled
-  windows, contradicted titles, missing identity and activation focus reset.
+  windows, contradicted titles, missing identity, activation focus reset and
+  sheets attached to the selected or a different window.
   Injected candidates use the production rule: concrete targets match by
   window ID only, so title/frame evidence tests use synthetic minimized IDs.
 - **A window lookup fails (`ax-targeting-failed`, `no-match`) or falls back

@@ -40,6 +40,7 @@ enum ActivationVerificationTests {
         ("ActivationVerification/store_sameAppSiblingFocusKeepsRanks", storeSameAppApplicationOnlyKeepsRanks),
         ("ActivationVerification/store_targetCarriesRowCountAndPermission", storeTargetCarriesRowCountAndPermission),
         ("ActivationVerification/store_verifiedSelectionIsRemembered", storeVerifiedSelectionIsRemembered),
+        ("ActivationVerification/store_onlySelectedWindowsSheetCompletesSwitch", storeOnlySelectedWindowsSheetCompletesSwitch),
         ("ActivationVerification/store_lateVerifiedResultCannotOverrideNewerFocus", storeLateVerifiedResultCannotOverrideNewerFocus),
         ("ActivationVerification/store_dispatchSeparatesQueueAndExecution", storeDispatchSeparatesQueueAndExecution),
         ("ActivationVerification/store_returnToSourceBeforeCompletionIsNotOverridden", storeReturnToSourceIsNotOverridden),
@@ -603,6 +604,37 @@ enum ActivationVerificationTests {
         catalog.visibleItems = crossAppWindows
         _ = try await commitAndWait(store, selecting: 2)
         try expectEqual(tracker.recentWindowIDs.first, 2)
+    }
+
+    @MainActor static func storeOnlySelectedWindowsSheetCompletesSwitch() async throws {
+        for sheetOwnerIndex in [0, 1] {
+            let catalog = MockWindowCatalog()
+            let tracker = MRUTracker(userDefaults: makeIsolatedUserDefaults())
+            let activator = WindowActivator(
+                activateApplicationOverride: { _ in true },
+                isApplicationActiveOverride: { _ in false },
+                matchCandidatesOverride: { _ in ([window(2), window(3)], 2) },
+                focusSampleOverride: { _, matchedIndex in
+                    .init(targetApplicationActive: true, focusedWindowError: 0,
+                          focusedWindowIsMatchedElement: false,
+                          focusedSheetBelongsToMatchedElement: matchedIndex == sheetOwnerIndex)
+                },
+                restoreFocusOverride: { _, _ in false },
+                focusObservationBudgetSeconds: 0
+            )
+            let store = makeStore(activator: activator, tracker: tracker, catalog: catalog)
+            defer { store.cancel() }
+            catalog.visibleItems = crossAppWindows
+            let fields = try await commitAndWait(store, selecting: 2)
+            if sheetOwnerIndex == 0 {
+                try expectEqual(string(fields, "result"), "selected-target")
+                try expect(!store.isVisible, "the selected window's sheet should leave the panel closed")
+                try expectEqual(tracker.recentWindowIDs.first, 2)
+            } else {
+                try expectEqual(string(fields, "result"), nil, "the other window's sheet should fail selection")
+                try expect(store.isVisible, "a failed switch should reopen the panel")
+            }
+        }
     }
 
     @MainActor static func storeLateVerifiedResultCannotOverrideNewerFocus() async throws {

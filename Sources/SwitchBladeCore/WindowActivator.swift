@@ -56,16 +56,22 @@ final class WindowActivator: WindowActivating, @unchecked Sendable {
         let targetApplicationActive: Bool
         let focusedWindowError: Int32
         let focusedWindowIsMatchedElement: Bool?
+        var focusedSheetBelongsToMatchedElement = false
     }
 
-    /// Focus of the *matched* element. `focused` says nothing about whether the
-    /// match itself was the selected window; see `WindowMatchEvidence`.
+    /// Focus of the matched window or its attached sheet. Target identity
+    /// still requires independent `WindowMatchEvidence`.
     enum MatchedElementFocus: String, Sendable {
         case focused = "matched-element-focused"
+        case attachedSheetFocused = "attached-sheet-focused"
         case otherWindowFocused = "other-window-focused"
         case targetApplicationInactive = "target-application-inactive"
         case unknown
         case notObserved = "not-observed"
+
+        var confirmsMatchedWindow: Bool {
+            self == .focused || self == .attachedSheetFocused
+        }
     }
 
     struct MatchedElementFocusObservation: Equatable, Sendable {
@@ -248,8 +254,7 @@ final class WindowActivator: WindowActivating, @unchecked Sendable {
 
     /// `selectedTarget` needs all three independent facts: the app is active,
     /// the AX match had unique evidence over a complete readable candidate
-    /// list, and that matched element was observed focused. Focus alone only
-    /// proves the matched element got focus, not that it was the selected row.
+    /// list, and focus was observed on that window or its attached sheet.
     ///
     /// An unidentified target that may not fall back to the app is `failed`
     /// without any activation attempt. For an exact window-ID target, only an
@@ -269,12 +274,13 @@ final class WindowActivator: WindowActivating, @unchecked Sendable {
         guard applicationActivated else { return (.failed, "application-activation-unconfirmed") }
         guard !raiseWithheld, targeted else { return (.applicationOnly, targetingReason) }
         guard evidence.isUnique else { return (.applicationOnly, "match-evidence-\(evidence.basis)") }
-        guard focus == .focused else {
+        guard focus.confirmsMatchedWindow else {
             let listedSiblingMayBeFocused = evidence.basis == "window-id" && focus == .otherWindowFocused
                 && !applicationLevelIsSafe
             return (listedSiblingMayBeFocused ? .failed : .applicationOnly, "matched-element-\(focus.rawValue)")
         }
-        return (.selectedTarget, "verified-unique-match-focused")
+        return (.selectedTarget, focus == .attachedSheetFocused
+            ? "verified-unique-match-attached-sheet-focused" : "verified-unique-match-focused")
     }
 
     /// App activation raises the app's own choice of window. Allow it for an
@@ -340,10 +346,11 @@ final class WindowActivator: WindowActivating, @unchecked Sendable {
     static func classifyFocusSample(_ sample: MatchedElementFocusSample) -> MatchedElementFocus {
         guard sample.targetApplicationActive else { return .targetApplicationInactive }
         guard let isMatched = sample.focusedWindowIsMatchedElement else { return .unknown }
-        return isMatched ? .focused : .otherWindowFocused
+        if isMatched { return .focused }
+        return sample.focusedSheetBelongsToMatchedElement ? .attachedSheetFocused : .otherWindowFocused
     }
 
-    /// Polls within a soft budget until the matched element is focused. An
+    /// Polls within a soft budget until focus confirms the matched window. An
     /// in-flight AX read can outlast the budget (per-call messaging timeout);
     /// the last sample decides any non-focused outcome, so unknown stays unknown.
     static func observeMatchedElementFocus(
@@ -360,10 +367,10 @@ final class WindowActivator: WindowActivating, @unchecked Sendable {
             samples += 1
             let outcome = classifyFocusSample(current)
             let elapsed = now() - start
-            if outcome == .focused || elapsed + intervalSeconds > budgetSeconds {
+            if outcome.confirmsMatchedWindow || elapsed + intervalSeconds > budgetSeconds {
                 return MatchedElementFocusObservation(
                     outcome: outcome, samples: samples, elapsedMs: elapsed * 1000,
-                    budgetExhausted: outcome != .focused, lastSample: current
+                    budgetExhausted: !outcome.confirmsMatchedWindow, lastSample: current
                 )
             }
             wait(intervalSeconds)
@@ -427,8 +434,19 @@ final class WindowActivator: WindowActivating, @unchecked Sendable {
                 focusedWindowIsMatchedElement: nil
             )
         }
+        let isMatched = CFEqual(value, matched)
+        let isAttachedSheet = active && !isMatched && isSheet(value as! AXUIElement, attachedTo: matched)
         return MatchedElementFocusSample(targetApplicationActive: active, focusedWindowError: 0,
-                                         focusedWindowIsMatchedElement: CFEqual(value, matched))
+                                         focusedWindowIsMatchedElement: isMatched,
+                                         focusedSheetBelongsToMatchedElement: isAttachedSheet)
+    }
+
+    private func isSheet(_ focused: AXUIElement, attachedTo matched: AXUIElement) -> Bool {
+        guard axString(kAXRoleAttribute, on: focused) == kAXSheetRole else { return false }
+        var parent: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(focused, kAXParentAttribute as CFString, &parent) == .success,
+              let parent, CFGetTypeID(parent) == AXUIElementGetTypeID() else { return false }
+        return CFEqual(parent, matched)
     }
 
     private func isApplicationActive(pid: pid_t) -> Bool {
