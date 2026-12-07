@@ -214,6 +214,11 @@ See `AGENTS.md` for the full list with rationale. Headlines:
   `com.apple.loginwindow` is excluded in every scope. Do not infer that an
   offscreen row is closed merely because AXWindows is empty: some minimized
   windows use the established remembered-window fallback.
+- **An icon-only tile remains after its window disappears** → an application
+  fallback from the minimized AX scan requires fresh evidence for each opening.
+  Keep it out of the open-items cache and remove it when a new scan omits it or
+  a window already represents the same application. Current-app fallback rows
+  supplied by the visible catalog follow that catalog.
 - **TCC permissions reset after rebuild** → local-signing path broke. Check
   `scripts/setup-local-codesign.sh` output. Should not happen with current setup.
 - **All previews disappear after a Space change or unlock** → a failed

@@ -141,9 +141,16 @@ struct MinimizedWindowCache {
     private var items: [WindowItem] = []
     private var confirmedAt: [CGWindowID: Date] = [:]
 
+    var applicationFallbackIDs: Set<CGWindowID> {
+        Set(items.lazy.filter(\.isApplicationFallback).map(\.id))
+    }
+
     func freshItems(now: Date, maxAge: TimeInterval) -> [WindowItem] {
+        // An app fallback can reopen the application without a concrete window
+        // target. Only a new scan may offer it again.
         items.filter { item in
-            confirmedAt[item.id].map { now.timeIntervalSince($0) <= maxAge } ?? false
+            !item.isApplicationFallback
+                && (confirmedAt[item.id].map { now.timeIntervalSince($0) <= maxAge } ?? false)
         }
     }
 
@@ -157,6 +164,8 @@ struct MinimizedWindowCache {
         let freshOwners = Set(snapshot.items.map(\.windowProcessIdentifier))
         let visibleIDs = Set(visibleItems.filter { !$0.isMinimized }.map(\.id))
         let visibleOwners = Set(visibleItems.filter { !$0.isMinimized }.map(\.windowProcessIdentifier))
+        let representedApplications = Set((visibleItems + snapshot.items).lazy
+            .filter { !$0.isApplicationFallback }.map(\.pid))
         let retained = previous.filter {
             (incompleteOwners.contains($0.windowProcessIdentifier)
                 || (snapshot.unresolvedWindowProcessIDs.contains($0.windowProcessIdentifier)
@@ -178,10 +187,11 @@ struct MinimizedWindowCache {
                 preview: nil, icon: item.icon, bundleIdentifier: item.bundleIdentifier,
                 windowOwnerPID: item.windowOwnerPID)
         }
-        items = snapshot.items + privacySafeRetained
+        items = snapshot.items.filter { !$0.isApplicationFallback || !representedApplications.contains($0.pid) }
+            + privacySafeRetained
         let retainedIDs = Set(retained.map(\.id))
         confirmedAt = confirmedAt.filter { retainedIDs.contains($0.key) }
-        for item in snapshot.items { confirmedAt[item.id] = now }
+        for item in snapshot.items where !item.isApplicationFallback { confirmedAt[item.id] = now }
         return items
     }
 }

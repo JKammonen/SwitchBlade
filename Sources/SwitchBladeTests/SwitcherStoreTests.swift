@@ -46,6 +46,8 @@ enum SwitcherStoreTests {
         ("Store/cachedDelayPath_mergesMinimizedAfterPanelShow", cachedDelayPath_mergesMinimized),
         ("Store/requestCycle_cachedOpenIncludesRememberedMinimizedBeforeAXMerge", requestCycle_cachedOpenIncludesRememberedMinimizedBeforeAXMerge),
         ("Store/minimizedMerge_clearsRememberedMinimizedWhenAXSnapshotEmpty", minimizedMerge_clearsRememberedMinimizedWhenAXSnapshotEmpty),
+        ("Store/minimizedMerge_doesNotReuseAppFallbackOnQuickReopen", minimizedMergeDoesNotReuseAppFallbackOnQuickReopen),
+        ("Store/minimizedMerge_partialScanReplacesAppFallbackWithConcreteWindow", minimizedMergePartialScanReplacesAppFallbackWithConcreteWindow),
         ("Store/minimizedMerge_incompleteSnapshotKeepsRememberedMinimized", minimizedMergeIncompleteSnapshotKeepsRememberedMinimized),
         ("Store/minimizedMerge_keepsSyntheticWindowAtMRURank", minimizedMerge_keepsSyntheticWindowAtMRURank),
         ("Store/minimizedMerge_redactedTitleShowsAppOnly", minimizedMerge_redactedTitleShowsAppOnly),
@@ -839,6 +841,64 @@ enum SwitcherStoreTests {
             !store.items.contains(where: { $0.id == minimizedID }),
             "empty AX minimized snapshot should remove the remembered minimized row instead of keeping a ghost tile"
         )
+    }
+
+    @MainActor static func minimizedMergeDoesNotReuseAppFallbackOnQuickReopen() async throws {
+        let (store, catalog, activator, _) = makeStore()
+        defer { store.cancel() }
+        let fallback = makeItem(
+            id: SyntheticApplicationID.make(pid: 300, bundleIdentifier: "com.apple.mail", appName: "Mail"),
+            pid: 300, appName: "Mail", title: "", canCapturePreview: false, bundleIdentifier: "com.apple.mail"
+        )
+        let frontmost = makeItem(id: 1, pid: 100, isFrontmostApp: true)
+        let otherWindow = makeItem(id: 2, pid: 200)
+        catalog.visibleItems = [frontmost, otherWindow]
+        catalog.minimizedItems = [fallback]
+        await openSwitcher(store)
+        for _ in 0 ..< 60 where !store.items.contains(where: { $0.id == fallback.id }) {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        try expect(store.items.contains { $0.id == fallback.id }, "the first scan should add Mail's fallback")
+        store.cancel()
+
+        catalog.minimizedItems = []
+        catalog.minimizedSnapshotDelayNanoseconds = 100_000_000
+        store.requestCycle(forward: true)
+        try expectEqual(store.selectedID, otherWindow.id, "the initial selection must use a real window")
+        try expect(!store.items.contains { $0.id == fallback.id }, "the old fallback must not be selectable before the scan")
+        store.commitSelection()
+        for _ in 0 ..< 60 where activator.activatedItems.isEmpty {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        try expectEqual(activator.activatedItems.map(\.id), [otherWindow.id])
+        try expect(activator.reopenedApplicationPIDs.isEmpty)
+    }
+
+    @MainActor static func minimizedMergePartialScanReplacesAppFallbackWithConcreteWindow() async throws {
+        let (store, catalog, _, _) = makeStore()
+        defer { store.cancel() }
+        let fallback = makeItem(
+            id: SyntheticApplicationID.make(pid: 300, bundleIdentifier: "com.apple.mail", appName: "Mail"),
+            pid: 300, appName: "Mail", title: "", canCapturePreview: false, bundleIdentifier: "com.apple.mail"
+        )
+        let concrete = makeItem(id: 30, pid: 300, appName: "Mail", isMinimized: true,
+                                canCapturePreview: false, bundleIdentifier: "com.apple.mail")
+        catalog.visibleItems = [makeItem(id: 1, pid: 100, isFrontmostApp: true), makeItem(id: 2, pid: 200)]
+        catalog.minimizedItems = [fallback]
+        await openSwitcher(store)
+        for _ in 0 ..< 60 where !store.items.contains(where: { $0.id == fallback.id }) {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        try expect(store.items.contains { $0.id == fallback.id })
+        store.cancel()
+        catalog.minimizedItems = [concrete]
+        catalog.minimizedSnapshotIsComplete = false
+        catalog.minimizedSnapshotDelayNanoseconds = 100_000_000
+        store.requestCycle(forward: true)
+        for _ in 0 ..< 60 where !store.items.contains(where: { $0.id == concrete.id }) {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        try expectEqual(store.items.filter { $0.pid == fallback.pid }.map(\.id), [concrete.id])
     }
 
     @MainActor static func minimizedMergeIncompleteSnapshotKeepsRememberedMinimized() async throws {

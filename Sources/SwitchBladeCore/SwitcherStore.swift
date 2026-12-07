@@ -2753,13 +2753,17 @@ final class SwitcherStore: ObservableObject {
         _ orderedItems: [WindowItem],
         context: String
     ) -> [WindowItem] {
-        let visibleIDs = Set(orderedItems.filter { !$0.isMinimized }.map(\.id))
+        // Selection and merge writeback may pass the current panel's fallback
+        // rows here. A later opening must wait for its own AX evidence.
+        let applicationFallbackIDs = minimizedCache.applicationFallbackIDs
+        let cacheableItems = orderedItems.filter { !applicationFallbackIDs.contains($0.id) }
+        let visibleIDs = Set(cacheableItems.filter { !$0.isMinimized }.map(\.id))
         let rememberedMinimizedItems = freshCachedMinimizedItems().filter { !visibleIDs.contains($0.id) }
-        guard !rememberedMinimizedItems.isEmpty else { return orderedItems }
+        guard !rememberedMinimizedItems.isEmpty else { return cacheableItems }
 
         let rememberedMinimizedIDs = Set(rememberedMinimizedItems.map(\.id))
         let minimizedApplicationPIDs = Set(rememberedMinimizedItems.map(\.pid))
-        let baseItems = orderedItems.filter { item in
+        let baseItems = cacheableItems.filter { item in
             guard !rememberedMinimizedIDs.contains(item.id) else { return false }
             return !item.isApplicationFallback || !minimizedApplicationPIDs.contains(item.pid)
         }
@@ -2771,7 +2775,7 @@ final class SwitcherStore: ObservableObject {
                     ? item.withPreview(nil)
                     : previewCache.hydrated(item, liveItems: baseItems + rememberedMinimizedItems)
             }
-        guard !additions.isEmpty || baseItems != orderedItems else { return orderedItems }
+        guard !additions.isEmpty || baseItems != cacheableItems else { return cacheableItems }
 
         return orderItems(
             mruTracker.orderedForDisplay(
@@ -3526,14 +3530,18 @@ final class SwitcherStore: ObservableObject {
 
     private func mergeMinimizedItems(_ snapshot: MinimizedWindowSnapshot, generation: Int) -> [CGWindowID] {
         guard isVisible, previewGeneration == generation else { return [] }
+        // The AX scan also supplies icon-only application fallbacks. They
+        // have isMinimized == false but still belong to the AX snapshot.
+        let previousFallbackIDs = minimizedCache.applicationFallbackIDs
+        let baseItems = items.filter { !$0.isMinimized && !previousFallbackIDs.contains($0.id) }
         let minimized = minimizedCache.reconcile(
-            snapshot, visibleItems: items, now: Date(), maxAge: cachedOpenItemsMaxAge
+            snapshot, visibleItems: baseItems, now: Date(), maxAge: cachedOpenItemsMaxAge
         )
         let previousSelectedID = selectedID
         let minimizedIDs = Set(minimized.map(\.id))
         let minimizedApplicationPIDs = Set(minimized.map(\.pid))
-        let visibleItems = items.filter { item in
-            guard !item.isMinimized, !minimizedIDs.contains(item.id) else { return false }
+        let visibleItems = baseItems.filter { item in
+            guard !minimizedIDs.contains(item.id) else { return false }
             return !item.isApplicationFallback || !minimizedApplicationPIDs.contains(item.pid)
         }
         let minimizedItems = minimized.map { item in
