@@ -11,6 +11,7 @@ enum CaptureTimeoutTests {
         ("CaptureRecovery/cancelledPrimarySkipsFallback", cancelledPrimarySkipsFallback),
         ("CaptureRecovery/retryTimeoutUsesFallback", retryTimeoutUsesFallback),
         ("CaptureRecovery/successSkipsFallback", successSkipsFallback),
+        ("CaptureRecovery/blackFrameUsesFallbackButTransparentFrameDoesNot", blackFrameUsesFallbackButTransparentFrameDoesNot),
         ("CaptureRecovery/missingContentUsesFallback", missingContentUsesFallback),
         ("CaptureRecovery/missingContentRejectsPrivateFrame", missingContentRejectsPrivateFrame),
         ("CaptureRecovery/missingContentRequiresPermission", missingContentRequiresPermission),
@@ -91,6 +92,22 @@ enum CaptureTimeoutTests {
             fallback: { called.value = true; return .failed })
         try expect(outcome.image != nil)
         try expect(!called.value, "A successful primary must not add fallback work")
+    }
+
+    static func blackFrameUsesFallbackButTransparentFrameDoesNot() async throws {
+        let fallbackCalls = LockedValue(0)
+        let fallback: @Sendable () async -> WindowCatalog.FallbackAttemptResult = {
+            fallbackCalls.withValue { $0 += 1 }
+            return .success(makeRasterPreview())
+        }
+        let black = await WindowCatalog.captureWithRecovery(windowID: 1,
+            primary: { .success(makeRasterPreview(black: true)) }, fallback: fallback)
+        try expectEqual(fallbackCalls.value, 1)
+        try expect(black.image.map { !PreviewCacheStore.isUniformlyBlack($0) } ?? false)
+        let transparent = await WindowCatalog.captureWithRecovery(windowID: 2,
+            primary: { .success(makeRasterPreview(alpha: 0)) }, fallback: fallback)
+        try expectEqual(fallbackCalls.value, 1, "protected-content signal must not trigger fallback")
+        try expectEqual(transparent.image.map { PreviewCacheStore.frameQuality($0) }, .fullyTransparent)
     }
 
     static func missingContentCapture(sharingState: Int, permission: Bool = true) async -> [CGWindowID: NSImage] {

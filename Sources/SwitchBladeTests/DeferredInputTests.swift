@@ -77,7 +77,7 @@ enum DeferredInputTests {
             try expect(f.store.shouldTrackModifierRelease)
             f.store.handleAppActivation(pid: 200) // expected own activation must not cancel the input
             if !held { f.store.commitSelection() }
-            try await wait { held ? f.store.isVisible : f.calls == 2 }
+            try await wait { held ? f.store.isVisible && f.store.selectedID == 1 : f.calls == 2 }
             if held {
                 try expectEqual(f.store.selectedID, 1, "default must be A after B completes")
                 try expectEqual(f.calls, 1)
@@ -102,7 +102,7 @@ enum DeferredInputTests {
                 try await f.startSelection()
                 f.store.requestCycle(forward: true)
                 if !held { f.store.commitSelection() }
-                try await wait { f.store.isVisible }
+                try await wait { f.store.isVisible && f.store.selectedID == 3 }
                 try expectEqual(f.store.selectedID, 3, "deferred forward moves the failed B selection to C")
                 let calls = f.calls
                 await runPendingMainTasks()
@@ -209,7 +209,7 @@ enum DeferredInputTests {
             for direction in directions { f.store.requestCycle(forward: direction) }
             f.store.commitSelection() // stored release says up, but live modifier was re-pressed
             f.flags = SwitchBladeSettings.shared.modifier.cgFlag
-            try await wait { f.store.isVisible }
+            try await wait { f.store.isVisible && f.store.selectedID == expected && f.calls == 1 }
             try expectEqual(f.store.selectedID, expected)
             try expectEqual(f.calls, 1)
         }

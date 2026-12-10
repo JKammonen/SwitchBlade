@@ -45,6 +45,7 @@ final class MockWindowCatalog: WindowSnapshotProviding, @unchecked Sendable {
     var minimizedSnapshotIsComplete = true
     var unresolvedMinimizedProcessIDs: Set<pid_t> = []
     var previewsToReturn: [CGWindowID: NSImage] = [:]
+    var beforeCapturePreviews: (@Sendable ([CGWindowID]) async -> Void)?
     var visibleSnapshotDelayNanoseconds: UInt64 = 0
     var minimizedSnapshotDelayNanoseconds: UInt64 = 0
 
@@ -128,6 +129,7 @@ final class MockWindowCatalog: WindowSnapshotProviding, @unchecked Sendable {
             _captureWindowIDCalls.append(requestedIDs)
             _allowedOffscreenWindowIDCalls.append(allowedOffscreenWindowIDs.intersection(requestedIDs))
         }
+        await beforeCapturePreviews?(requestedIDs)
         let requestedSet = Set(requestedIDs)
         return previewsToReturn.filter { requestedSet.contains($0.key) }
     }

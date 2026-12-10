@@ -71,6 +71,7 @@ enum SwitcherStoreTests {
         ("Store/previewCapture_skipsUncapturableItems", previewCapture_skipsUncapturableItems),
         ("Store/previewCapture_rejectsUniformBlackFrame", previewCaptureRejectsUniformBlackFrame),
         ("Store/previewCapture_limitsDeferredBatch", previewCapture_limitsDeferredBatch),
+        ("Store/previewCapture_slowPriorityDoesNotDelayOtherWindows", previewCaptureSlowPriorityDoesNotDelayOtherWindows),
         ("Store/previewCapture_skipsCachedDeferredItems", previewCapture_skipsCachedDeferredItems),
         ("Store/warmPreviewCache_populatesFirstOpen", warmPreviewCache_populatesFirstOpen),
         ("Store/warmPreviewCache_primesHiddenDisplayItems", warmPreviewCache_primesHiddenDisplayItems),
@@ -113,9 +114,9 @@ enum SwitcherStoreTests {
         ("Store/snap_failure_keepsPanelVisible", snap_failureKeepsPanelVisible),
         // commit / cancel
         ("Store/commitSelection_activatesAndHides", commit_activates),
-        ("Store/commitSelection_hidesBeforeDelayedActivationCompletes", commit_hidesBeforeDelayedActivationCompletes),
+        ("Store/commitSelection_hidesAfterDelayedActivationCompletes", commit_hidesAfterDelayedActivationCompletes),
         ("Store/commitSelection_reopenDuringActivationIsIgnored", commit_reopenDuringActivationIsIgnored),
-        ("Store/commitSelection_activationFailure_reopensPanel", commit_activationFailureReopensPanel),
+        ("Store/commitSelection_activationFailure_keepsPanelOpen", commit_activationFailureKeepsPanelOpen),
         ("Store/commitSelection_withNoSelection_hides", commit_noSelection),
         ("Store/cancel_hidesWithoutActivating", cancel_hides),
         // close
@@ -1896,6 +1897,38 @@ enum SwitcherStoreTests {
         try expectEqual(store.items.map(\.id), [1])
     }
 
+    @MainActor static func previewCaptureSlowPriorityDoesNotDelayOtherWindows() async throws {
+        let settings = SwitchBladeSettings.shared
+        let oldPreviewMode = settings.previewMode
+        settings.previewMode = .livePreviews
+        defer { settings.previewMode = oldPreviewMode }
+        let (store, catalog, _, _) = makeStore()
+        let (priorityGate, releasePriority) = AsyncStream<Void>.makeStream()
+        defer {
+            releasePriority.finish()
+            store.cancel()
+        }
+        let priorityStarted = LockedValue(false)
+        catalog.beforeCapturePreviews = { ids in
+            guard ids.contains(2) else { return }
+            priorityStarted.value = true
+            for await _ in priorityGate { break }
+        }
+        catalog.visibleItems = [makeItem(id: 1, pid: 100, isFrontmostApp: true),
+                                makeItem(id: 2, pid: 200), makeItem(id: 3, pid: 300)]
+        let preview = NSImage(size: CGSize(width: 8, height: 8))
+        catalog.previewsToReturn = [2: preview, 3: preview]
+
+        await openSwitcher(store)
+        for _ in 0 ..< 60 where !store.items.contains(where: { $0.id == 3 && $0.preview === preview }) {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        try expect(priorityStarted.value)
+        try expectNil(store.items.first(where: { $0.id == 2 })?.preview)
+        try expect(store.items.contains { $0.id == 3 && $0.preview === preview },
+                   "the other preview should be applied before the priority capture completes")
+    }
+
     @MainActor static func previewCapture_limitsDeferredBatch() async throws {
         let settings = SwitchBladeSettings.shared
         let oldPreviewMode = settings.previewMode
@@ -1913,8 +1946,9 @@ enum SwitcherStoreTests {
         await runPendingMainTasks(20)
 
         try expectEqual(catalog.captureWindowIDCalls.count, 3)
-        try expectEqual(catalog.captureWindowIDCalls[0], [CGWindowID(2), CGWindowID(1)])
-        try expectEqual(catalog.captureWindowIDCalls[1], [3, 4, 5, 6, 7, 8, 9, 10].map(CGWindowID.init))
+        try expectEqual(Set(catalog.captureWindowIDCalls.prefix(2)), Set([
+            [CGWindowID(2), CGWindowID(1)], (3...10).map(CGWindowID.init)
+        ]))
         try expectEqual(catalog.captureWindowIDCalls[2], [CGWindowID(11), CGWindowID(12), CGWindowID(13)])
     }
 
@@ -1946,8 +1980,9 @@ enum SwitcherStoreTests {
 
         try expectEqual(catalog.captureWindowIDCalls.count, 4)
         try expectEqual(catalog.captureWindowIDCalls[0], [CGWindowID(11), CGWindowID(12)])
-        try expectEqual(catalog.captureWindowIDCalls[1], [CGWindowID(2), CGWindowID(1)])
-        try expectEqual(catalog.captureWindowIDCalls[2], [3, 4, 5, 6, 7, 8, 9, 10].map(CGWindowID.init))
+        try expectEqual(Set(catalog.captureWindowIDCalls.dropFirst().prefix(2)), Set([
+            [CGWindowID(2), CGWindowID(1)], (3...10).map(CGWindowID.init)
+        ]))
         try expectEqual(catalog.captureWindowIDCalls[3], [CGWindowID(13), CGWindowID(14)])
     }
 
@@ -2749,7 +2784,7 @@ enum SwitcherStoreTests {
         try expectEqual(activator.activatedItems.map(\.id), [1])
     }
 
-    @MainActor static func commit_hidesBeforeDelayedActivationCompletes() async throws {
+    @MainActor static func commit_hidesAfterDelayedActivationCompletes() async throws {
         let (store, catalog, activator, _) = makeStore()
         activator.actionDelayNanoseconds = 100_000_000
         catalog.visibleItems = [
@@ -2761,13 +2796,12 @@ enum SwitcherStoreTests {
 
         store.commitSelection()
 
-        // The AX worker is delayed, but the committed switcher surface must not
-        // linger while macOS finishes activation confirmation off-main.
+        // While AX resolves the selection, the UI stays responsive and visible.
         var mainActorProgressed = false
         Task { @MainActor in mainActorProgressed = true }
         await Task.yield()
         try expect(mainActorProgressed)
-        try expect(!store.isVisible)
+        try expect(store.isVisible)
         try expect(activator.activatedItems.isEmpty)
 
         try? await Task.sleep(nanoseconds: 120_000_000)
@@ -2790,7 +2824,7 @@ enum SwitcherStoreTests {
         store.requestCycle(forward: true)
         await Task.yield()
 
-        try expect(!store.isVisible)
+        try expect(store.isVisible)
         try expectEqual(catalog.visibleSnapshotCount, 1)
 
         try? await Task.sleep(nanoseconds: 120_000_000)
@@ -2799,7 +2833,7 @@ enum SwitcherStoreTests {
         try expect(!store.isVisible)
     }
 
-    @MainActor static func commit_activationFailureReopensPanel() async throws {
+    @MainActor static func commit_activationFailureKeepsPanelOpen() async throws {
         let (store, catalog, activator, _) = makeStore()
         activator.activationSucceeds = false
         activator.actionDelayNanoseconds = 100_000_000
@@ -2809,11 +2843,15 @@ enum SwitcherStoreTests {
         ]
         await openSwitcher(store)
         store.selectedID = 2
+        var hides = 0
+        var shows = 0
+        store.onHide = { hides += 1 }
+        store.onShow = { shows += 1 }
 
         store.commitSelection()
         await Task.yield()
 
-        try expect(!store.isVisible)
+        try expect(store.isVisible)
         try expect(activator.activatedItems.isEmpty)
 
         try? await Task.sleep(nanoseconds: 120_000_000)
@@ -2822,6 +2860,19 @@ enum SwitcherStoreTests {
         try expectEqual(activator.activatedItems.map(\.id), [2])
         try expect(store.isVisible)
         try expectEqual(store.selectedID, 2)
+        try expect(store.selectedWindowActivationFailed)
+        try expectEqual(hides, 0)
+        try expectEqual(shows, 0)
+
+        activator.activationSucceeds = true
+        activator.actionDelayNanoseconds = 0
+        store.selectedID = 1
+        try expect(!store.selectedWindowActivationFailed)
+        store.commitSelection()
+        await runPendingMainTasks()
+        try expectEqual(activator.activatedItems.map(\.id), [2, 1])
+        try expectEqual(hides, 1)
+        try expect(!store.isVisible)
     }
 
     @MainActor static func commit_noSelection() async throws {

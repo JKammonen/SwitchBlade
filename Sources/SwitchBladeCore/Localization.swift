@@ -347,6 +347,7 @@ public enum L10n {
         case menuZoom
         case menuBringAllToFront
         case tooltipSettings
+        case windowSwitchFailed
         case tooltipSecureInputActive
         case tooltipSecureInputStale
         case accessibilityStatusItemLabel

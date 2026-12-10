@@ -150,7 +150,8 @@ enum PartialActivationTests {
         store.commitSelection()
         try await waitUntil { completed.value }
         try expectEqual(store.isVisible, !shouldDismiss)
-        try expectEqual(showsAfterRelease, shouldDismiss ? 0 : 1)
+        try expectEqual(showsAfterRelease, 0)
+        try expectEqual(store.selectedWindowActivationFailed, !shouldDismiss)
         try expectEqual(tracker.recentWindowIDs, ranksBefore)
     }
 

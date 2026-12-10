@@ -244,9 +244,9 @@ enum FocusTrackingDiagnosticsTests {
         f.store.selectedID = target.id
         f.store.commitSelection()
         try await waitUntil { activator.started.value }
-        try expect(!f.store.isSwitching, "activate hides before the detached action returns")
+        try expect(f.store.isVisible, "the panel remains visible during the detached action")
         try expect(recording.fields("deferred_focus_upgrade").isEmpty,
-                        "hiding a committed action must not probe while it owns the lane")
+                        "a committed action must not probe while it owns the lane")
         if succeeds { f.store.handleAppActivation(pid: target.pid) }
         activator.gate.signal()
         try await waitUntil { !recording.fields(succeeds ? "selection_action_dispatch" : "selection_action_failed").isEmpty }

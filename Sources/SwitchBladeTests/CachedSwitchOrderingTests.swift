@@ -9,6 +9,7 @@ enum CachedSwitchOrderingTests {
         ("CachedSwitch/healAfterQuickCommitDoesNotOverwriteSelectionCache", healAfterQuickCommitKeepsSelectionCache),
         ("CachedSwitch/emptyHealSnapshotKeepsPaintedRows", emptyHealSnapshotKeepsPaintedRows),
         ("CachedSwitch/unchangedHealDoesNotRestartPreviewCapture", unchangedHealDoesNotRestartCapture),
+        ("CachedSwitch/healReusesCapturesAndRefreshesOnlyChangedWindows", healReusesCaptures),
         ("CachedSwitch/sameIDHealAppliesProtectedStateToOpenPanel", sameIDHealAppliesProtectedState),
         ("CachedSwitch/healInsertingFrontWindowKeepsDefaultPosition", healKeepsDefaultPosition),
         ("CachedSwitch/healAfterUserMoveKeepsChosenWindow", healAfterUserMoveKeepsChosenWindow),
@@ -142,6 +143,47 @@ enum CachedSwitchOrderingTests {
         try await runPendingMainTasks()
         try expectEqual(catalog.captureCallCount, capturesBeforeHeal, "unchanged membership must not recapture")
         try expectEqual(store.items.map(\.id), original.map(\.id))
+    }
+
+    @MainActor private static func healReusesCaptures() async throws {
+        for changesTitle in [false, true] {
+            let (store, catalog, _, _) = makeStore(initialFrontmostAppPID: 100)
+            let (gate, release) = AsyncStream<Void>.makeStream()
+            defer {
+                release.finish()
+                store.cancel()
+            }
+            let front = makeItem(id: 1, pid: 100, isFrontmostApp: true)
+            let target = makeItem(id: 2, pid: 200, title: "Original")
+            let other = makeItem(id: 3, pid: 300)
+            catalog.visibleItems = [front, target, other]
+            await store.warmPreviewCache(context: "capture-heal-seed")
+            let initialCalls = catalog.captureCallCount
+            let priorityStarted = LockedValue(false)
+            catalog.beforeCapturePreviews = { ids in
+                guard ids.contains(2) else { return }
+                let first = priorityStarted.withValue { started in
+                    defer { started = true }
+                    return !started
+                }
+                if first { for await _ in gate { break } }
+            }
+            let preview = NSImage(size: CGSize(width: 8, height: 8))
+            catalog.previewsToReturn = [1: preview, 2: preview, 3: preview]
+            let refreshedTarget = changesTitle ? makeItem(id: 2, pid: 200, title: "Updated") : target
+            catalog.visibleItems = [front.withFrontmostState(false), refreshedTarget, other]
+            catalog.visibleSnapshotDelayNanoseconds = 40_000_000
+            store.requestCycle(forward: true)
+            try await waitUntil { priorityStarted.value && store.items.first(where: { $0.id == 1 })?.isFrontmostApp == false }
+            try expectEqual(store.items.first(where: { $0.id == 2 })?.title, refreshedTarget.title)
+            release.finish()
+            try await waitUntil { store.items.allSatisfy { $0.preview === preview } }
+            await runPendingMainTasks()
+            let ids = catalog.captureWindowIDCalls.dropFirst(initialCalls).flatMap { $0 }
+            try expectEqual(ids.filter { $0 == 1 }.count, 1)
+            try expectEqual(ids.filter { $0 == 3 }.count, 1)
+            try expectEqual(ids.filter { $0 == 2 }.count, changesTitle ? 2 : 1)
+        }
     }
 
     /// Outlook can turn a window protected without a new ID. The heal scan's
@@ -359,7 +401,7 @@ enum CachedSwitchOrderingTests {
             store.commitSelection()
         }
         try await waitUntil { activator.started.value }
-        try expectEqual(store.isSwitching, snap, "activate hides early; snap completes while switching")
+        try expect(store.isVisible, "the selector stays visible during the window action")
         store.handleAppActivation(pid: 200)
         activator.release()
         try await waitUntil { completion.completed.value }

@@ -384,6 +384,7 @@ struct WindowCaptureOutcome {
     let firstAttempt: SCContentCache.CaptureAttemptResult
     let secondAttempt: SCContentCache.CaptureAttemptResult?
     let fallbackAttempt: WindowCatalog.FallbackAttemptResult?
+    var rejectedBlackPrimary = false
 }
 
 struct PreviewCaptureWindowState: Equatable {
@@ -2118,6 +2119,8 @@ final class WindowCatalog: WindowSnapshotProviding, Sendable {
         let permitPool = capturePermitPool
 
         return await withTaskGroup(of: WindowCaptureOutcome.self) { group in
+            let logWindowOutcomes = PerformanceLoggingState.mode == .debug
+            var windowOutcomes: [String] = []
             var nextIndex = 0
             var firstAttemptTimeouts = 0
             var firstAttemptFailures = 0
@@ -2160,15 +2163,21 @@ final class WindowCatalog: WindowSnapshotProviding, Sendable {
 
             var result: [CGWindowID: NSImage] = [:]
             for await captureResult in group {
+                if logWindowOutcomes, captureResult.rejectedBlackPrimary {
+                    windowOutcomes.append("id=\(captureResult.windowID),outcome=primary-uniformly-black")
+                }
                 switch captureResult.firstAttempt {
                 case .success:
                     break
                 case .failed:
                     firstAttemptFailures += 1
+                    if logWindowOutcomes { windowOutcomes.append("id=\(captureResult.windowID),outcome=primary-failed") }
                 case .timedOut:
                     firstAttemptTimeouts += 1
+                    if logWindowOutcomes { windowOutcomes.append("id=\(captureResult.windowID),outcome=primary-timeout") }
                 case .resourceLimited:
                     firstAttemptResourceLimits += 1
+                    if logWindowOutcomes { windowOutcomes.append("id=\(captureResult.windowID),outcome=primary-resource-limit") }
                 }
 
                 if let secondAttempt = captureResult.secondAttempt {
@@ -2247,6 +2256,16 @@ final class WindowCatalog: WindowSnapshotProviding, Sendable {
                 allowedOffscreenWindowIDs: requestedOffscreenWindowIDs
             )
             let transitionRejected = result.count - acceptedWindowIDs.count
+            if logWindowOutcomes {
+                windowOutcomes += scMissingIDs.map { "id=\($0),outcome=missing-from-screen-capture" }
+                windowOutcomes += requestedIDs.compactMap { id in
+                    if acceptedWindowIDs.contains(id) { return nil }
+                    return "id=\(id),outcome=\(result[id] == nil ? "no-frame" : "transition-rejected")"
+                }
+                if !windowOutcomes.isEmpty {
+                    PerformanceDiagnostics.recordRows("preview_window_capture", fields: [:], rows: windowOutcomes)
+                }
+            }
             if transitionRejected > 0 {
                 result = result.filter { acceptedWindowIDs.contains($0.key) }
                 Logger.capture.notice(
@@ -2899,14 +2918,14 @@ final class WindowCatalog: WindowSnapshotProviding, Sendable {
         fallback: @Sendable () async -> FallbackAttemptResult
     ) async -> WindowCaptureOutcome {
         let first = await primary()
-        if case .success(let image) = first {
+        if case .success(let image) = first, !PreviewCacheStore.isUniformlyBlack(image) {
             return WindowCaptureOutcome(windowID: windowID, image: image,
                 firstAttempt: first, secondAttempt: nil, fallbackAttempt: nil)
         }
         var second: SCContentCache.CaptureAttemptResult?
         if !Task.isCancelled, case .failed = first {
             second = await primary()
-            if case .success(let image) = second {
+            if case .success(let image) = second, !PreviewCacheStore.isUniformlyBlack(image) {
                 return WindowCaptureOutcome(windowID: windowID, image: image,
                     firstAttempt: first, secondAttempt: second, fallbackAttempt: nil)
             }
@@ -2920,8 +2939,17 @@ final class WindowCatalog: WindowSnapshotProviding, Sendable {
         let recovered = await fallback()
         let image: NSImage?
         if case .success(let value) = recovered { image = value } else { image = nil }
+        // A uniformly black frame took the same recovery path as a timeout.
+        // Fully transparent frames return above so the cache can clear any
+        // previous content without probing an alternative capture API.
+        let rejectedBlackPrimary: Bool
+        switch second ?? first {
+        case .success: rejectedBlackPrimary = true
+        default: rejectedBlackPrimary = false
+        }
         return WindowCaptureOutcome(windowID: windowID, image: image,
-            firstAttempt: first, secondAttempt: second, fallbackAttempt: recovered)
+            firstAttempt: first, secondAttempt: second, fallbackAttempt: recovered,
+            rejectedBlackPrimary: rejectedBlackPrimary)
     }
 
     // CGWindowListCreateImage is deprecated in macOS 14 but still functional.

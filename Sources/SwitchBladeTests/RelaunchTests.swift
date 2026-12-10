@@ -126,6 +126,7 @@ enum RelaunchTests {
         store.selectedID = 2
         store.commitSelection()
         try await Task.sleep(nanoseconds: 50_000_000)
+        store.cancel()
         try expect(!store.isVisible)
         try expect(!store.isIdleForRelaunch, "a dismissed panel can still own detached AX work")
         for _ in 0..<100 where !store.isIdleForRelaunch { try await Task.sleep(nanoseconds: 10_000_000) }

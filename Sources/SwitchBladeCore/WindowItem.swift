@@ -28,6 +28,12 @@ struct WindowActionTarget: Identifiable, Equatable, Sendable {
 }
 
 struct WindowItem: Identifiable, Equatable {
+    struct PreviewSource: Equatable, Sendable {
+        let target: WindowActionTarget
+        let canCapture: Bool
+        let isTitleRedacted: Bool
+    }
+
     let windowID: CGWindowID
     let pid: pid_t
     let appName: String
@@ -51,6 +57,11 @@ struct WindowItem: Identifiable, Equatable {
     var id: CGWindowID { windowID }
     var windowProcessIdentifier: pid_t { windowOwnerPID ?? pid }
     var isApplicationFallback: Bool { SyntheticApplicationID.isSynthetic(windowID) }
+
+    var previewSource: PreviewSource {
+        PreviewSource(target: withFrontmostState(false).actionTarget,
+                      canCapture: canCapturePreview, isTitleRedacted: isTitleRedacted)
+    }
 
     /// Every scanned fact except the rendered images. Equal IDs are not equal
     /// rows: a window can keep its ID while its title, owner or privacy state

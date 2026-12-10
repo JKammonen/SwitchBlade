@@ -425,6 +425,17 @@ See `AGENTS.md` for the full list with rationale. Headlines:
   `focus_restored_after_activation` without window titles. Action correlation
   and stale-completion guards remain in force. Synthetic rows lack concrete ID
   continuity; their unique title/frame match is a weaker documented limit.
+  A visible panel stays open while activation is pending. A failed selection
+  reports the failure in the current panel without restarting capture. A
+  verified or app-only success closes the panel, and a failed hidden release
+  still opens its recovery panel once.
+  Selected/frontmost and other initial windows capture concurrently within the
+  shared permit limits. A uniformly black primary frame uses bounded recovery;
+  fully transparent frames continue to invalidate cached pixels. Debug capture
+  diagnostics for missing, failed, rejected and blank frames use window IDs.
+  Visible-list reconciliation preserves captures for unchanged window sources
+  and queues only new or changed sources behind the current pass. Late pixels
+  are checked against the current owner, geometry, title and privacy state.
   Regressions: `ActivationVerification/*` includes 14 overlapping untitled
   windows, contradicted titles, missing identity, activation focus reset and
   sheets attached to the selected or a different window.

@@ -129,6 +129,13 @@ struct SwitcherView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack {
+                if store.selectedWindowActivationFailed {
+                    Text(L10n.tr(.windowSwitchFailed))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                }
                 Spacer()
                 Button(action: store.openSettings) {
                     Image(systemName: "gearshape")

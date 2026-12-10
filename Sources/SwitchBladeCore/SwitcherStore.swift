@@ -59,6 +59,11 @@ final class SwitcherStore: ObservableObject {
     @Published private(set) var panelColumnCount = 1
     @Published private(set) var panelTileWidth: CGFloat = 220
     @Published var selectedID: WindowItem.ID?
+    @Published private var failedActivationID: WindowItem.ID?
+
+    var selectedWindowActivationFailed: Bool {
+        failedActivationID != nil && selectedID == failedActivationID
+    }
 
     var onShow: (() -> Void)?
     var onHide: (() -> Void)?
@@ -117,6 +122,7 @@ final class SwitcherStore: ObservableObject {
     private let bundleIdentifierForPID: @MainActor (pid_t) -> String?
 
     private var previewLoadTask: Task<Void, Never>?
+    private var pendingPreviewRefreshIDs: Set<CGWindowID> = []
     private var minimizedMergeTask: Task<Void, Never>?
     private var openRefreshTask: Task<Void, Never>?
     private var staleCacheHealTask: Task<Void, Never>?
@@ -437,9 +443,11 @@ final class SwitcherStore: ObservableObject {
             if wasOpening { hide() }
         }
         let externalWhileSwitching = pid != switchBladePID && isSwitching && pendingSelfActivation == nil
+        let exactSelectionActivation = activeActivationTargetPID == pid && pendingSelfActivation?.windowID != nil
         let disposition: String
         if pid == switchBladePID { disposition = "ignored-own-app" }
         else if externalWhileSwitching { disposition = isVisible ? "deferred-focus-visible" : "deferred-focus-switching" }
+        else if exactSelectionActivation { disposition = "exact-self-activation" }
         else if isVisible { disposition = "ignored-visible" }
         else if isSwitching { disposition = "ignored-switching" }
         else if pendingSelfActivation?.windowID != nil { disposition = "exact-self-activation" }
@@ -449,7 +457,7 @@ final class SwitcherStore: ObservableObject {
             "self_activation": .bool(pendingSelfActivation != nil),
             "target_window_id": .int(Int(pendingSelfActivation?.windowID ?? 0))
         ])
-        if pid != switchBladePID, !isSwitching || externalWhileSwitching {
+        if pid != switchBladePID, !isSwitching || externalWhileSwitching || exactSelectionActivation {
             // A newer external activation supersedes any deferred app, even
             // when its PID equals the tracked one. Own panel activation does not.
             deferredFocusedWindowPID = nil
@@ -1056,6 +1064,7 @@ final class SwitcherStore: ObservableObject {
     }
 
     func choose(_ item: WindowItem) {
+        guard !isWindowActionLaneBusy else { return }
         Logger.switcher.info(
             "Choose item id=\(item.id, privacy: .public) pid=\(item.pid, privacy: .public)"
         )
@@ -1155,6 +1164,7 @@ final class SwitcherStore: ObservableObject {
             logDeferredCycle(input, outcome: "modifier-released")
             return
         }
+        guard !isWindowActionLaneBusy else { return }
         if isSwitching, !isVisible {
             if case .previewHidden = phase, let item = selectedItem {
                 if hiddenStaleCommitNeedsFreshSnapshot(for: item) {
@@ -1166,8 +1176,7 @@ final class SwitcherStore: ObservableObject {
                 )
                 performSelectionAction(
                     for: item,
-                    actionName: "activate",
-                    dismissVisiblePanelImmediately: true
+                    actionName: "activate"
                 ) { activator, selectedItem in
                     Self.activateSelectionTarget(selectedItem, using: activator)
                 }
@@ -1189,8 +1198,7 @@ final class SwitcherStore: ObservableObject {
         )
         performSelectionAction(
             for: item,
-            actionName: "activate",
-            dismissVisiblePanelImmediately: true
+            actionName: "activate"
         ) { activator, selectedItem in
             Self.activateSelectionTarget(selectedItem, using: activator)
         }
@@ -1533,7 +1541,6 @@ final class SwitcherStore: ObservableObject {
         liveItems: [WindowItem]? = nil,
         actionName: String,
         source: String? = nil,
-        dismissVisiblePanelImmediately: Bool = false,
         action: @escaping @Sendable (WindowActivating, WindowActionTarget) -> WindowActivationResult
     ) -> Bool {
         let actionStart = Date()
@@ -1545,7 +1552,7 @@ final class SwitcherStore: ObservableObject {
         actionTarget.applicationRowCount = liveItems.filter { $0.pid == item.pid }.count
         actionTarget.accessibilityUnavailable = permissionState.needsAccessibility
         let target = actionTarget
-        let dismissBeforeCompletion = dismissVisiblePanelImmediately && isVisible
+        if actionName == "activate", !isWindowActionLaneBusy { failedActivationID = nil }
         let sourceAppPID = currentAppPID
         let backgroundedPID = sourceAppPID.flatMap { pid in
             pid != item.pid && pid != switchBladePID ? pid : nil
@@ -1618,7 +1625,6 @@ final class SwitcherStore: ObservableObject {
                     actionName: actionName,
                     actionSource: actionSource,
                     sourceAppPID: sourceAppPID,
-                    dismissedBeforeCompletion: dismissBeforeCompletion,
                     actionStart: actionStart,
                     activationRequestID: activationRequestID,
                     backgroundedFocusBeforeActivation: backgroundedFocusBeforeActivation.value,
@@ -1636,9 +1642,6 @@ final class SwitcherStore: ObservableObject {
                 cancelActivationRequest(pid: item.pid, id: activationRequestID)
             }
             recoverFromRefusedSelectionAction(item: item, liveItems: liveItems, actionName: actionName, source: actionSource)
-        }
-        if started, dismissBeforeCompletion {
-            hide(cancelWindowAction: false, scheduleWarmups: false)
         }
         return started
     }
@@ -1737,7 +1740,6 @@ final class SwitcherStore: ObservableObject {
         actionName: String,
         actionSource: String,
         sourceAppPID: pid_t?,
-        dismissedBeforeCompletion: Bool,
         actionStart: Date,
         activationRequestID: UUID?,
         backgroundedFocusBeforeActivation: WindowItem?,
@@ -1780,11 +1782,8 @@ final class SwitcherStore: ObservableObject {
                currentAppPID == sourceAppPID || currentAppPID == item.pid {
                 sourceFocusBeforePanel = originalSourceFocus
             }
-            if dismissedBeforeCompletion {
-                applyDisplayItems(hydratedForDisplay(liveItems), selectedID: item.id)
-                enterPreviewHidden(stale: false)
-                showPreparedPanelIfNeeded()
-            } else if !isVisible {
+            if actionName == "activate" { failedActivationID = item.id }
+            if !isVisible {
                 if case .resolving = phase {
                     applyDisplayItems(hydratedForDisplay(liveItems), selectedID: item.id)
                     enterPreviewHidden(stale: false)
@@ -1877,11 +1876,7 @@ final class SwitcherStore: ObservableObject {
         }
         let cacheSyncMs = Date().timeIntervalSince(cacheSyncStart) * 1000
         let scheduledAt = Date()
-        if dismissedBeforeCompletion {
-            schedulePostHideWarmups()
-        } else {
-            hide(cancelWindowAction: false)
-        }
+        hide(cancelWindowAction: false)
         let dispatchDelayMs = Date().timeIntervalSince(scheduledAt) * 1000
         let preHideMs = scheduledAt.timeIntervalSince(actionStart) * 1000
         let totalPrepareMs = Date().timeIntervalSince(actionStart) * 1000
@@ -2038,6 +2033,7 @@ final class SwitcherStore: ObservableObject {
     }
 
     private func invalidateDisplayCachesForSettingsChange(preserveConcretePreviews: Bool = false) {
+        failedActivationID = nil
         activeActionIntent?.invalidate()
         previousSwitchIntentGeneration &+= 1
         let wasDeferredOpening = deferredOpening != nil
@@ -2051,6 +2047,7 @@ final class SwitcherStore: ObservableObject {
         previewGeneration += 1
         previewLoadTask?.cancel()
         previewLoadTask = nil
+        pendingPreviewRefreshIDs.removeAll()
         minimizedMergeTask?.cancel()
         minimizedMergeTask = nil
         staleCacheHealTask?.cancel()
@@ -2180,6 +2177,7 @@ final class SwitcherStore: ObservableObject {
         cancelWindowAction: Bool = true,
         scheduleWarmups: Bool = true
     ) {
+        failedActivationID = nil
         if cancelWindowAction {
             activeActionIntent?.invalidate()
             previousSwitchIntentGeneration &+= 1
@@ -2192,6 +2190,7 @@ final class SwitcherStore: ObservableObject {
         previewGeneration += 1
         previewLoadTask?.cancel()
         previewLoadTask = nil
+        pendingPreviewRefreshIDs.removeAll()
         minimizedMergeTask?.cancel()
         minimizedMergeTask = nil
         openItemsWarmupTask?.cancel()
@@ -2513,6 +2512,8 @@ final class SwitcherStore: ObservableObject {
             return 0
         }
         let previousSelectedID = selectedID
+        let previousSources = previewSources(for: items)
+        let previousIDs = Set(items.map(\.id))
         let hydrateStart = Date()
         let hydratedItems = hydratedForDisplay(orderedItems)
         let hydrateMs = Date().timeIntervalSince(hydrateStart) * 1000
@@ -2532,9 +2533,13 @@ final class SwitcherStore: ObservableObject {
 
         recordDisplayOrder(context: "stale-cache-refresh")
 
-        previewLoadTask?.cancel()
         if showAfterRefresh {
-            showWithPreviews()
+            let freshSources = previewSources(for: hydratedItems)
+            let changedIDs = freshSources.keys.filter { previousSources[$0] != freshSources[$0] }
+            queuePreviewRefresh(changedIDs)
+            if previousIDs != Set(hydratedItems.map(\.id)) || !changedIDs.isEmpty {
+                scheduleMinimizedMerge()
+            }
         }
         return hydrateMs
     }
@@ -3347,6 +3352,7 @@ final class SwitcherStore: ObservableObject {
             priorityWindowIDs.append(frontmostID)
         }
         let remainingInitialWindowIDs = initialWindowIDs.filter { !priorityWindowIDs.contains($0) }
+        let initialSources = previewSources(for: items)
         let catalog = self.catalog
 
         hoverEnabled = false
@@ -3356,30 +3362,29 @@ final class SwitcherStore: ObservableObject {
         scheduleMinimizedMerge()
 
         previewLoadTask = Task {
-            let batchStart = Date()
-            var previews: [CGWindowID: NSImage] = [:]
-            let firstBatchWindowIDs = priorityWindowIDs
-            if !firstBatchWindowIDs.isEmpty {
-                let batchPreviews = await catalog.capturePreviews(
-                    for: firstBatchWindowIDs,
-                    maxCount: nil,
-                    maxConcurrentCaptures: min(4, firstBatchWindowIDs.count),
-                    allowedOffscreenWindowIDs: []
-                )
-                guard !Task.isCancelled else { return }
-                previews.merge(batchPreviews) { _, fresh in fresh }
-                await self.applyPreviews(batchPreviews, generation: generation)
+            defer {
+                if self.previewGeneration == generation { self.previewLoadTask = nil }
             }
+            let batchStart = Date()
+            let firstBatchWindowIDs = priorityWindowIDs
+            // The focused and selected windows use at most two of the six
+            // capture slots. They must not block other visible previews.
+            async let remainingCount = self.loadPreviewBatch(
+                remainingInitialWindowIDs, sources: initialSources, maxConcurrentCaptures: 4, generation: generation
+            )
+            let firstCount = await self.loadPreviewBatch(
+                firstBatchWindowIDs, sources: initialSources, maxConcurrentCaptures: 2, generation: generation
+            )
 
             guard !Task.isCancelled else { return }
             let firstBatchMs = Date().timeIntervalSince(batchStart) * 1000
             let successRate = firstBatchWindowIDs.isEmpty ? 0
-                : Double(previews.count) / Double(firstBatchWindowIDs.count)
+                : Double(firstCount) / Double(firstBatchWindowIDs.count)
             let batchSummary = self.performanceMetrics.recordFirstPreviewBatch(milliseconds: firstBatchMs)
             PerformanceDiagnostics.record(
                 "first_preview_batch",
                 fields: [
-                    "captured": .int(previews.count),
+                    "captured": .int(firstCount),
                     "initial_requested": .int(firstBatchWindowIDs.count),
                     "milliseconds": .double(firstBatchMs),
                     "success_rate": .double(successRate),
@@ -3388,33 +3393,18 @@ final class SwitcherStore: ObservableObject {
             )
             if PerformanceLoggingState.mode != .off {
                 Logger.switcher.info(
-                    "First preview batch: \(previews.count, privacy: .public)/\(initialWindowIDs.count, privacy: .public) in \(firstBatchMs, format: .fixed(precision: 1), privacy: .public) ms (rate \(successRate, format: .fixed(precision: 2), privacy: .public)); rolling n=\(batchSummary.count, privacy: .public), avg=\(batchSummary.average, format: .fixed(precision: 1), privacy: .public), p95=\(batchSummary.p95, format: .fixed(precision: 1), privacy: .public), p99=\(batchSummary.p99, format: .fixed(precision: 1), privacy: .public), max=\(batchSummary.max, format: .fixed(precision: 1), privacy: .public)"
+                    "First preview batch: \(firstCount, privacy: .public)/\(firstBatchWindowIDs.count, privacy: .public) in \(firstBatchMs, format: .fixed(precision: 1), privacy: .public) ms (rate \(successRate, format: .fixed(precision: 2), privacy: .public)); rolling n=\(batchSummary.count, privacy: .public), avg=\(batchSummary.average, format: .fixed(precision: 1), privacy: .public), p95=\(batchSummary.p95, format: .fixed(precision: 1), privacy: .public), p99=\(batchSummary.p99, format: .fixed(precision: 1), privacy: .public), max=\(batchSummary.max, format: .fixed(precision: 1), privacy: .public)"
                 )
             }
 
-            let failedFirstBatchWindowIDs = firstBatchWindowIDs.filter { previews[$0] == nil }
-            let followUpInitialWindowIDs = Self.uniqueWindowIDs(
-                failedFirstBatchWindowIDs + remainingInitialWindowIDs
-            )
-            if !followUpInitialWindowIDs.isEmpty {
-                let followUpPreviews = await catalog.capturePreviews(
-                    for: followUpInitialWindowIDs,
-                    maxCount: nil,
-                    maxConcurrentCaptures: min(4, followUpInitialWindowIDs.count),
-                    allowedOffscreenWindowIDs: []
-                )
-                guard !Task.isCancelled else { return }
-                previews.merge(followUpPreviews) { _, fresh in fresh }
-                await self.applyPreviews(followUpPreviews, generation: generation)
-            }
+            _ = await remainingCount
+            guard !Task.isCancelled else { return }
 
-            let firstBatchWindowIDSet = Set(firstBatchWindowIDs)
             let initialWindowIDSet = Set(initialWindowIDs)
             let uncachedDeferredWindowIDs = self.items.compactMap { item -> CGWindowID? in
                 guard !item.isMinimized,
                       item.canCapturePreview,
                       item.preview == nil,
-                      !firstBatchWindowIDSet.contains(item.windowID),
                       !initialWindowIDSet.contains(item.windowID) else {
                     return nil
                 }
@@ -3434,15 +3424,12 @@ final class SwitcherStore: ObservableObject {
                 )
             }
             if !deferredWindowIDs.isEmpty {
-                let allPreviews = await catalog.capturePreviews(
-                    for: deferredWindowIDs,
-                    maxCount: nil,
-                    maxConcurrentCaptures: 6,
-                    allowedOffscreenWindowIDs: []
-                )
-                guard !Task.isCancelled else { return }
-                await self.applyPreviews(allPreviews, generation: generation)
+                self.pendingPreviewRefreshIDs.subtract(deferredWindowIDs)
+                _ = await self.loadPreviewBatch(deferredWindowIDs, sources: self.previewSources(for: self.items),
+                                                maxConcurrentCaptures: 6, generation: generation)
             }
+            await self.drainPreviewRefreshes(generation: generation)
+            guard !Task.isCancelled else { return }
 
             // Refresh SC content cache after a full preview pass. Fast
             // Cmd+Tab+release is covered by the hide/app-activation warmup path.
@@ -3452,17 +3439,66 @@ final class SwitcherStore: ObservableObject {
         }
     }
 
-    private static func uniqueWindowIDs(_ windowIDs: [CGWindowID]) -> [CGWindowID] {
-        var seen: Set<CGWindowID> = []
-        return windowIDs.filter { seen.insert($0).inserted }
+    private func previewSources(for items: [WindowItem]) -> [CGWindowID: WindowItem.PreviewSource] {
+        Dictionary(items.lazy.filter { !$0.isMinimized && $0.canCapturePreview }.map {
+            ($0.id, $0.previewSource)
+        }, uniquingKeysWith: { first, _ in first })
     }
 
-    private func applyPreviews(_ previews: [CGWindowID: NSImage], generation: Int) async {
-        guard isVisible, previewGeneration == generation else { return }
+    private func queuePreviewRefresh(_ windowIDs: [CGWindowID]) {
+        guard SwitchBladeSettings.shared.previewMode != .iconsOnly, !windowIDs.isEmpty else { return }
+        pendingPreviewRefreshIDs.formUnion(windowIDs)
+        guard previewLoadTask == nil else { return }
+        let generation = previewGeneration
+        previewLoadTask = Task {
+            await drainPreviewRefreshes(generation: generation)
+            if previewGeneration == generation { previewLoadTask = nil }
+        }
+    }
+
+    private func drainPreviewRefreshes(generation: Int) async {
+        while !pendingPreviewRefreshIDs.isEmpty, !Task.isCancelled, previewGeneration == generation {
+            let sources = previewSources(for: items)
+            let ids = items.map(\.id).filter { pendingPreviewRefreshIDs.contains($0) && sources[$0] != nil }
+            pendingPreviewRefreshIDs.removeAll()
+            _ = await loadPreviewBatch(ids, sources: sources, maxConcurrentCaptures: 4, generation: generation)
+        }
+    }
+
+    private func loadPreviewBatch(
+        _ windowIDs: [CGWindowID], sources: [CGWindowID: WindowItem.PreviewSource],
+        maxConcurrentCaptures: Int, generation: Int
+    ) async -> Int {
+        let currentSources = previewSources(for: items)
+        let windowIDs = windowIDs.filter { sources[$0] != nil && sources[$0] == currentSources[$0] }
+        guard !windowIDs.isEmpty, !Task.isCancelled, previewGeneration == generation else { return 0 }
+        let previews = await catalog.capturePreviews(
+            for: windowIDs,
+            maxCount: nil,
+            maxConcurrentCaptures: min(maxConcurrentCaptures, windowIDs.count),
+            allowedOffscreenWindowIDs: []
+        )
+        guard !Task.isCancelled else { return 0 }
+        await applyPreviews(previews, generation: generation, sources: sources)
+        return previews.count
+    }
+
+    private func applyPreviews(_ previews: [CGWindowID: NSImage], generation: Int,
+                               sources: [CGWindowID: WindowItem.PreviewSource]? = nil) async {
+        guard isVisible, previewGeneration == generation, !Task.isCancelled else { return }
         // Classify blank frames off the main thread, then re-check the
         // generation: the panel may have hidden or reopened during the decode.
         let classifications = await PreviewCacheStore.classifyCapturedFrames(previews)
-        guard isVisible, previewGeneration == generation else { return }
+        guard isVisible, previewGeneration == generation, !Task.isCancelled else { return }
+        let previews = sources.map { sources in
+            let current = previewSources(for: items)
+            let liveIDs = Set(items.map(\.id))
+            return previews.filter { id, _ in
+                (sources[id] != nil && sources[id] == current[id])
+                    || (!liveIDs.contains(id) && classifications.fullyTransparentIDs.contains(id))
+            }
+        } ?? previews
+        let acceptedIDs = Set(previews.keys)
         recordRejectedBlankFrames(classifications)
         let acceptedPreviews = previewCache.record(
             previews,
@@ -3470,7 +3506,7 @@ final class SwitcherStore: ObservableObject {
             classifications: classifications
         )
         items = items.map { item in
-            if classifications.fullyTransparentIDs.contains(item.windowID) {
+            if acceptedIDs.contains(item.windowID), classifications.fullyTransparentIDs.contains(item.windowID) {
                 return item.withPreview(nil)
             }
             return acceptedPreviews[item.windowID].map { item.withPreview($0) } ?? item
@@ -3481,6 +3517,11 @@ final class SwitcherStore: ObservableObject {
         let rejectedCount = classifications.uniformlyBlackIDs.count
         let transparentCount = classifications.fullyTransparentIDs.count
         guard rejectedCount > 0 || transparentCount > 0 else { return }
+        if PerformanceLoggingState.mode == .debug {
+            PerformanceDiagnostics.recordRows("preview_window_validation", fields: [:], rows:
+                classifications.uniformlyBlackIDs.sorted().map { "id=\($0),outcome=uniformly-black" }
+                    + classifications.fullyTransparentIDs.sorted().map { "id=\($0),outcome=fully-transparent" })
+        }
         Logger.capture.notice(
             "Rejected blank previews: black=\(rejectedCount, privacy: .public), transparent=\(transparentCount, privacy: .public)"
         )
