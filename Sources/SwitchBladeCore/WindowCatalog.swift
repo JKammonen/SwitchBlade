@@ -1205,6 +1205,8 @@ final class WindowCatalog: WindowSnapshotProviding, Sendable {
         var windowOffsets: [pid_t: Int] = [:]
     }
     private let minimizedScanProgress = LockedValue(MinimizedScanProgress())
+    // A hint for bypassing a partial cached list. Never authorizes display.
+    private let offscreenHosts = LockedValue<Set<pid_t>>([])
     private let rememberedConcreteWindows = LockedValue<[pid_t: [RememberedConcreteWindow]]>([:])
     private let validatedFloatingWindowSignatures = LockedValue<
         [pid_t: Set<ValidatedFloatingWindowSignature>]
@@ -1424,6 +1426,23 @@ final class WindowCatalog: WindowSnapshotProviding, Sendable {
                [.optionAll, .excludeDesktopElements],
                kCGNullWindowID
            ) as? [[String: Any]] {
+            if windowOwnerPID == nil {
+                let known = rememberedWindows
+                if !known.isEmpty {
+                    let ids = Set(known.map(\.windowID))
+                    let index = WindowSharingStateIndex(rawList: allWindows.filter {
+                        guard let id = $0[kCGWindowNumber as String] as? UInt32 else { return false }
+                        return ids.contains(id)
+                    })
+                    offscreenHosts.value = Set(known.compactMap { window in
+                        index.hasSafeRetainedOffscreenWindow(
+                            windowID: window.windowID, ownerPID: window.windowProcessIdentifier
+                        ) ? window.hostProcessIdentifier : nil
+                    })
+                } else {
+                    offscreenHosts.value = []
+                }
+            }
             var includedWindowIDs = Set(primaryRawList.compactMap {
                 $0[kCGWindowNumber as String] as? UInt32
             })
@@ -2516,6 +2535,47 @@ final class WindowCatalog: WindowSnapshotProviding, Sendable {
                 bundleIdentifier: item.bundleIdentifier)
         }
         mergeRememberedWindows(observations, runningApplicationsByPID: runningApplicationsByPID)
+    }
+
+    func hasOffSpaceCandidates(excluding hosts: Set<pid_t>) -> Bool {
+        WindowFilterState.scope == .currentSpace && !offscreenHosts.value.isSubset(of: hosts)
+    }
+
+    /// Check only known offscreen owners before resolving the first Tab. The
+    /// normal full AX scan still reconciles minimized windows after first paint.
+    func verifiedOpeningFallbacks(excluding hosts: Set<pid_t>) async -> [WindowItem] {
+        let candidates = offscreenHosts.value.subtracting(hosts)
+        guard WindowFilterState.scope == .currentSpace, !candidates.isEmpty else { return [] }
+        let running = Self.runningApplicationSnapshot()
+        let descriptors = running.applications.map(Self.applicationDescriptor)
+        let hidden = HiddenAppFilterState.normalizedTokens
+        var resolutions: [pid_t: WindowApplicationResolution] = [:]
+        var empty = Set<pid_t>()
+        // Bound new AX work even if one application is slow to answer.
+        let deadline = ProcessInfo.processInfo.systemUptime + Double(Self.auxiliaryWindowAXTimeoutSeconds)
+        for window in rememberedWindows where candidates.contains(window.hostProcessIdentifier) {
+            let owner = window.windowProcessIdentifier
+            guard resolutions[owner] == nil,
+                  let app = running.applicationsByProcessIdentifier[owner],
+                  let resolution = resolveWindowApplication(app,
+                      runningApplicationsByPID: running.applicationsByProcessIdentifier,
+                      runningApplicationDescriptors: descriptors),
+                  resolution.hostProcessIdentifier == window.hostProcessIdentifier,
+                  shouldIncludeApplication(resolution, hiddenAppTokens: hidden) else { continue }
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            guard !Task.isCancelled, remaining > 0 else { break }
+            resolutions[owner] = resolution
+            let element = AXUIElementCreateApplication(owner)
+            _ = AXUIElementSetMessagingTimeout(element, Float(remaining))
+            if axWindows(for: element)?.isEmpty == true { empty.insert(owner) }
+        }
+        guard !Task.isCancelled, !empty.isEmpty else { return [] }
+        return rememberedWindowFallbackItems(
+            representedApplicationPIDs: hosts, axEmptyWindowProcessIdentifiers: empty,
+            applicationResolutionsByPID: resolutions, sharingStateIndex: .fromCurrentWindowList(),
+            scope: WindowFilterState.scope, frontmostPID: NSWorkspace.shared.frontmostApplication?.processIdentifier,
+            hiddenAppTokens: hidden
+        )
     }
 
     private func rememberedWindowFallbackItems(

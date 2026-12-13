@@ -145,6 +145,12 @@ struct MinimizedWindowCache {
     private var items: [WindowItem] = []
     private var confirmedAt: [CGWindowID: Date] = [:]
 
+    /// These rows belong only to this opening, including its quick-release path.
+    mutating func replaceOpeningFallbacks(_ rows: [WindowItem]) {
+        items.removeAll(where: \.isApplicationFallback)
+        items.append(contentsOf: rows)
+    }
+
     var applicationFallbackIDs: Set<CGWindowID> {
         Set(items.lazy.filter(\.isApplicationFallback).map(\.id))
     }

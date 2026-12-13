@@ -377,8 +377,10 @@ See `AGENTS.md` for the full list with rationale. Headlines:
   updates neither the selected rank nor its outgoing source rank.
   `CachedSwitchOrderingTests` covers those paths without real window actions.
   A delayed minimized merge keeps surviving
-  displayed rows in their existing relative order and retains selection by ID;
-  new minimized rows use MRU insertion positions. An unavailable AX owner may
+  displayed rows in their existing relative order. New minimized rows use MRU
+  insertion positions and preserve selection by ID. If an off-Space application
+  arrives late in the original Tab or Shift-Tab slot, the untouched default
+  follows that slot. Explicit navigation and actions keep their targets. An unavailable AX owner may
   retain previously confirmed minimized rows only within their original cache
   lifetime. Fresh rows from that owner or privacy exclusions suppress uncertain
   retention; synthetic rows are also suppressed by fresh visible owner evidence.
@@ -539,8 +541,13 @@ See `AGENTS.md` for the full list with rationale. Headlines:
   double-modifier window path is not probed. Regressions:
   `ActivationOutcomeProbe/*`.
 - **New window missing immediately after launch/open (all apps)** → cache age
-  is not proof of membership. Every cached open paints immediately, then
-  reconciles a scope snapshot started after that open, including additions and
+  is not proof of membership. When a remembered offscreen host is absent from
+  the cached list, resolve a fresh snapshot and check candidate owners for
+  empty AX window lists before choosing the initial row, even on quick release.
+  The 50 ms budget bounds starting AX calls, not completion. The normal scan
+  still reconciles late rows. See the SpaceOrder tests. Other eligible cached
+  opens paint immediately, then
+  reconcile a scope snapshot started after that open, including additions and
   removals. Cold opens also reject a pre-open in-flight warmup snapshot.
   New opens/settings supersede old reconciliation; previews remain cached and
   current-Space/privacy filters still apply. Until the user moves the

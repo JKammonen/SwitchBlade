@@ -307,6 +307,9 @@ final class SwitcherStore: ObservableObject {
     /// reconciliation keeps this *position*, not the stale row's ID: a newly
     /// discovered frontmost window shifts every row down by one.
     private var openDefaultSelectionIndex: Int?
+    /// Keep the signed step until membership settles. With one visible row
+    /// both Tab and Shift-Tab initially resolve to zero.
+    private var openingCycleDelta: Int?
     private var selectionMovedSinceOpen = false
     private var activationOutcomeProbeTask: Task<Void, Never>?
     private let windowStackReader: WindowStackReading
@@ -607,13 +610,16 @@ final class SwitcherStore: ObservableObject {
         let snapshot = await snapshotVisibleOnlyOffMain(priority: .userInitiated)
         guard !Task.isCancelled, settingsGeneration == generation,
               isSwitching, !isVisible, openDiagnosticID == openID else { return }
+        let fallbacks = await openingFallbacks(for: snapshot)
+        guard !Task.isCancelled, settingsGeneration == generation,
+              isSwitching, !isVisible, openDiagnosticID == openID else { return }
         let ordered = orderItems(mruTracker.orderedForDisplay(
             from: snapshot, context: "space-change", snapshotDiagnosticID: lastReturnedSnapshotDiagnosticID
         ))
         openFromOrderedItems(
             ordered, openStart: startedAt, queueMs: nil, permissionMs: 0,
             snapshotMs: Date().timeIntervalSince(startedAt) * 1000,
-            orderMs: 0, source: "space-change"
+            orderMs: 0, source: "space-change", openingFallbacks: fallbacks
         )
     }
 
@@ -756,7 +762,8 @@ final class SwitcherStore: ObservableObject {
         ])
 
         if !cachedOpenItems.isEmpty {
-            if focusMembershipInvalidatedAt != nil {
+            if focusMembershipInvalidatedAt != nil ||
+                catalog.hasOffSpaceCandidates(excluding: Set(cachedOpenItems.map(\.pid))) {
                 openFromFreshSnapshotOffMain()
                 return
             }
@@ -1068,6 +1075,7 @@ final class SwitcherStore: ObservableObject {
         Logger.switcher.info(
             "Choose item id=\(item.id, privacy: .public) pid=\(item.pid, privacy: .public)"
         )
+        selectionMovedSinceOpen = true
         selectedID = item.id
         commitSelection()
     }
@@ -2093,8 +2101,11 @@ final class SwitcherStore: ObservableObject {
         }
 
         let count = orderedItems.count
-        let index = ((pendingOpenCycleDelta % count) + count) % count
-        return orderedItems[index].id
+        return orderedItems[cycleIndex(pendingOpenCycleDelta, count: count)].id
+    }
+
+    private func cycleIndex(_ delta: Int, count: Int) -> Int {
+        ((delta % count) + count) % count
     }
 
     private func orderItems(_ sourceItems: [WindowItem]) -> [WindowItem] {
@@ -2228,7 +2239,8 @@ final class SwitcherStore: ObservableObject {
         orderMs: Double,
         source: String,
         updateCachedItems: Bool = true,
-        showingStaleCachedItems: Bool = false
+        showingStaleCachedItems: Bool = false,
+        openingFallbacks: [WindowItem] = []
     ) {
         currentOpenSource = source
         // Cache membership can still be usable after a focused-window upgrade
@@ -2236,12 +2248,20 @@ final class SwitcherStore: ObservableObject {
         let rankedItems = orderItems(mruTracker.orderedForDisplay(
             from: orderedItems, context: "open:\(source)"
         ))
-        let displayOrderedItems = updateCachedItems
+        var displayOrderedItems = updateCachedItems
             ? updateCachedOpenItems(rankedItems)
             : orderedItemsWithRememberedMinimizedItems(
                 rankedItems,
                 context: "cached-open-display"
             )
+        if !openingFallbacks.isEmpty {
+            let represented = Set(displayOrderedItems.map(\.pid))
+            let additions = openingFallbacks.filter { $0.isApplicationFallback && !represented.contains($0.pid) }
+            minimizedCache.replaceOpeningFallbacks(additions)
+            displayOrderedItems = orderItems(mruTracker.orderedForDisplay(
+                from: displayOrderedItems + additions, context: "open-offscreen"
+            ))
+        }
         guard !displayOrderedItems.isEmpty else {
             pendingOpenCycleDelta = nil
             enterIdle()
@@ -2250,6 +2270,7 @@ final class SwitcherStore: ObservableObject {
         }
         // Display staleness is carried into the visible/previewHidden phase by the
         // mutators at the end of this method (enterPreviewHidden / enterVisible).
+        openingCycleDelta = pendingOpenCycleDelta
         let preselectedID = pendingOpenSelectedID(in: displayOrderedItems)
         pendingOpenCycleDelta = nil
 
@@ -2349,6 +2370,12 @@ final class SwitcherStore: ObservableObject {
         // `previewGeneration == generation` would always fail.
     }
 
+    private func openingFallbacks(for snapshot: [WindowItem]) async -> [WindowItem] {
+        let hosts = Set(snapshot.map(\.pid))
+        guard !snapshot.isEmpty, catalog.hasOffSpaceCandidates(excluding: hosts) else { return [] }
+        return await catalog.verifiedOpeningFallbacks(excluding: hosts)
+    }
+
     private func openFromFreshSnapshotOffMain() {
         openRefreshTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -2367,6 +2394,8 @@ final class SwitcherStore: ObservableObject {
             let visibleSnapshot = await self.snapshotVisibleOnlyOffMain(
                 priority: .userInitiated, minimumStartUptime: self.openRequestedUptime
             )
+            guard !Task.isCancelled, self.isSwitching, !self.isVisible else { return }
+            let openingFallbacks = await self.openingFallbacks(for: visibleSnapshot)
             let snapshotMs = Date().timeIntervalSince(snapshotStart) * 1000
 
             guard !Task.isCancelled, self.isSwitching, !self.isVisible else { return }
@@ -2396,7 +2425,8 @@ final class SwitcherStore: ObservableObject {
                 permissionMs: permissionMs,
                 snapshotMs: snapshotMs,
                 orderMs: orderMs,
-                source: "snapshot"
+                source: "snapshot",
+                openingFallbacks: openingFallbacks
             )
         }
     }
@@ -3639,7 +3669,14 @@ final class SwitcherStore: ObservableObject {
         }
         guard orderedItems != items else { return minimizedPreviewWindowIDs }
         items = orderedItems
-        if let previousSelectedID,
+        // A late off-Space row may fill the intended slot after a partial
+        // first paint. Never redirect an explicit choice or a pending action.
+        let index = cycleIndex(openingCycleDelta ?? 1, count: orderedItems.count)
+        if !selectionMovedSinceOpen, windowActionID == nil,
+           orderedItems[index].isApplicationFallback,
+           !previousFallbackIDs.contains(orderedItems[index].id) {
+            selectedID = orderedItems[index].id
+        } else if let previousSelectedID,
                   orderedItems.contains(where: { $0.id == previousSelectedID }) {
             selectedID = previousSelectedID
         } else {

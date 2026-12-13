@@ -42,6 +42,12 @@ func makeItem(
 final class MockWindowCatalog: WindowSnapshotProviding, @unchecked Sendable {
     var visibleItems: [WindowItem] = []
     var minimizedItems: [WindowItem] = []
+    var offSpaceCandidates = false
+    var openingFallbacks: [WindowItem] = []
+    func hasOffSpaceCandidates(excluding hosts: Set<pid_t>) -> Bool { offSpaceCandidates }
+    func verifiedOpeningFallbacks(excluding hosts: Set<pid_t>) async -> [WindowItem] {
+        openingFallbacks.filter { !hosts.contains($0.pid) }
+    }
     var minimizedSnapshotIsComplete = true
     var unresolvedMinimizedProcessIDs: Set<pid_t> = []
     var previewsToReturn: [CGWindowID: NSImage] = [:]

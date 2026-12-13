@@ -7,6 +7,11 @@ enum SwitcherStoreTests {
     static let all: [(String, @MainActor () async throws -> Void)] = [
         ("Store/transparentCaptureClearsDisplayedAndReopenedPreview", transparentCaptureClearsDisplayedAndReopenedPreview),
         ("Store/freshOpenUsesMRUBeforeEmptyMerge", freshOpenUsesMRUBeforeEmptyMerge),
+        ("SpaceOrder/transitionReleaseUsesOtherSpace", transitionReleaseUsesOtherSpace),
+        ("SpaceOrder/cachedReopenRevalidatesFallback", cachedReopenRevalidatesFallback),
+        ("SpaceOrder/lateFallbackSelectsSecondInBothDirections", lateFallbackSelectsSecond),
+        ("SpaceOrder/explicitChoiceSurvivesLateFallback", explicitChoiceSurvivesLateFallback),
+        ("SpaceOrder/quickReleaseAndReverseUseVerifiedRows", quickReleaseAndReverseUseVerifiedRows),
         ("Store/minimizedMergePreservesVisibleOrderAndSelection", minimizedMergePreservesVisibleOrderAndSelection),
         ("Store/minimizedOnlyPanelRetainsUnavailableThenClosesWhenEmpty", minimizedOnlyPanelRetainsUnavailableThenClosesWhenEmpty),
         ("Store/warmupDoesNotRetainRecreatedSingleWindow", warmupDoesNotRetainRecreatedSingleWindow),
@@ -1651,6 +1656,113 @@ enum SwitcherStoreTests {
         try expectEqual(Array(firstPaint.prefix(2)), [1, 12], "fresh MRU must win before first paint")
         try expectEqual(store.items.map(\.id), firstPaint, "empty merge must not reorder existing rows")
         try expectEqual(store.selectedID, firstSelection)
+    }
+
+    private static func spaceApp(_ pid: pid_t) -> WindowItem {
+        let name = "App-\(pid)"
+        return makeItem(id: SyntheticApplicationID.make(pid: pid, bundleIdentifier: nil, appName: name),
+                        pid: pid, appName: name, title: "", canCapturePreview: false)
+    }
+
+    @MainActor static func transitionReleaseUsesOtherSpace() async throws {
+        let (store, catalog, activator, _) = makeStore()
+        defer { store.cancel() }
+        catalog.visibleItems = [makeItem(id: 1, pid: 100), makeItem(id: 2, pid: 200)]
+        await openSwitcher(store)
+        catalog.visibleItems = [makeItem(id: 3, pid: 300, isFrontmostApp: true)]
+        catalog.offSpaceCandidates = true
+        catalog.openingFallbacks = [spaceApp(100)]
+        let transition = Task { await store.handleActiveSpaceChange() }
+        for _ in 0..<50 where store.isVisible { try await Task.sleep(nanoseconds: 2_000_000) }
+        store.commitSelection()
+        await transition.value
+        for _ in 0..<100 where activator.reopenedApplicationPIDs.isEmpty {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        try expectEqual(activator.reopenedApplicationPIDs, [100])
+        try expect(activator.activatedItems.isEmpty)
+    }
+
+    @MainActor static func cachedReopenRevalidatesFallback() async throws {
+        let tracker = MRUTracker(userDefaults: makeIsolatedUserDefaults())
+        let (store, catalog, _, _) = makeStore(mruTracker: tracker)
+        defer { store.cancel() }
+        let previous = spaceApp(900)
+        catalog.visibleItems = [makeItem(id: 1, pid: 100, isFrontmostApp: true), makeItem(id: 2, pid: 200)]
+        tracker.trackFocusedWindowActivation(previous)
+        await openSwitcher(store)
+        store.cancel()
+        catalog.offSpaceCandidates = true
+        catalog.openingFallbacks = [previous]
+        catalog.minimizedItems = [previous]
+        catalog.minimizedSnapshotDelayNanoseconds = 200_000_000
+        await openSwitcher(store)
+        try expectEqual(store.items.map(\.id), [1, previous.id, 2])
+        try expectEqual(store.selectedID, previous.id)
+        store.cancel()
+        catalog.openingFallbacks = []
+        catalog.minimizedItems = []
+        await openSwitcher(store)
+        try expectEqual(store.items.map(\.id), [1, 2])
+        try expectEqual(store.selectedID, 2)
+    }
+
+    @MainActor static func lateFallbackSelectsSecond() async throws {
+        for count in [1, 3] {
+            let tracker = MRUTracker(userDefaults: makeIsolatedUserDefaults())
+            let (store, catalog, _, _) = makeStore(mruTracker: tracker)
+            defer { store.cancel() }
+            let previous = spaceApp(900)
+            catalog.visibleItems = (1...count).map {
+                makeItem(id: UInt32($0), pid: pid_t(100 * $0), isFrontmostApp: $0 == 1)
+            }
+            tracker.trackFocusedWindowActivation(previous)
+            catalog.minimizedItems = [previous]
+            catalog.minimizedSnapshotDelayNanoseconds = 60_000_000
+            await openSwitcher(store)
+            for _ in 0..<100 where store.items.count == count {
+                try await Task.sleep(nanoseconds: 5_000_000)
+            }
+            try expectEqual(store.items.dropFirst().first?.id, previous.id)
+            try expectEqual(store.selectedID, previous.id, "default follows row two for \(count) original rows")
+        }
+    }
+
+    @MainActor static func explicitChoiceSurvivesLateFallback() async throws {
+        let tracker = MRUTracker(userDefaults: makeIsolatedUserDefaults())
+        let (store, catalog, _, _) = makeStore(mruTracker: tracker)
+        defer { store.cancel() }
+        let previous = spaceApp(900)
+        catalog.visibleItems = [makeItem(id: 1, pid: 100, isFrontmostApp: true), makeItem(id: 2, pid: 200)]
+        tracker.trackFocusedWindowActivation(previous)
+        catalog.minimizedItems = [previous]
+        catalog.minimizedSnapshotDelayNanoseconds = 150_000_000
+        await openSwitcher(store)
+        store.cycle(forward: true)
+        store.cycle(forward: false)
+        for _ in 0..<100 where store.items.count < 3 { try await Task.sleep(nanoseconds: 5_000_000) }
+        try expectEqual(store.items.count, 3)
+        try expectEqual(store.selectedID, 2)
+    }
+
+    @MainActor static func quickReleaseAndReverseUseVerifiedRows() async throws {
+        for forward in [true, false] {
+            let (store, catalog, activator, _) = makeStore(initialPanelShowDelayNanoseconds: 300_000_000)
+            defer { store.cancel() }
+            catalog.visibleItems = [makeItem(id: 1, pid: 100, isFrontmostApp: true)]
+            let others = [spaceApp(200), spaceApp(300)]
+            catalog.offSpaceCandidates = true
+            catalog.openingFallbacks = others
+            catalog.minimizedItems = others
+            store.requestCycle(forward: forward)
+            store.commitSelection()
+            for _ in 0..<100 where activator.reopenedApplicationPIDs.isEmpty && activator.activatedItems.isEmpty {
+                try await Task.sleep(nanoseconds: 5_000_000)
+            }
+            try expectEqual(activator.reopenedApplicationPIDs, [forward ? 200 : 300])
+            try expect(activator.activatedItems.isEmpty)
+            try expect(!store.isVisible)
+        }
     }
 
     @MainActor static func minimizedMergePreservesVisibleOrderAndSelection() async throws {

@@ -49,6 +49,8 @@ struct VisibleWindowSnapshot {
 /// tests inject a mock to drive snapshot contents without touching real CGWindow
 /// or ScreenCaptureKit APIs.
 protocol WindowSnapshotProviding: Sendable {
+    func hasOffSpaceCandidates(excluding hosts: Set<pid_t>) -> Bool
+    func verifiedOpeningFallbacks(excluding hosts: Set<pid_t>) async -> [WindowItem]
     func snapshotVisibleOnly() -> [WindowItem]
     func snapshotVisibleOnlyWithFocus() -> VisibleWindowSnapshot
     func snapshotMinimized(cancellation: CooperativeCancellationToken) async -> MinimizedWindowSnapshot
@@ -74,6 +76,9 @@ protocol WindowSnapshotProviding: Sendable {
 }
 
 extension WindowSnapshotProviding {
+    func hasOffSpaceCandidates(excluding hosts: Set<pid_t>) -> Bool { false }
+    func verifiedOpeningFallbacks(excluding hosts: Set<pid_t>) async -> [WindowItem] { [] }
+
     func snapshotVisibleOnlyWithFocus() -> VisibleWindowSnapshot {
         VisibleWindowSnapshot(items: snapshotVisibleOnly(), focusedWindow: nil)
     }
