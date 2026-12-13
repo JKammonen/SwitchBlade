@@ -3506,7 +3506,8 @@ final class SwitcherStore: ObservableObject {
             classifications: classifications
         )
         items = items.map { item in
-            if acceptedIDs.contains(item.windowID), classifications.fullyTransparentIDs.contains(item.windowID) {
+            let sourceID = item.retainedPreviewKey?.windowID ?? item.windowID
+            if acceptedIDs.contains(sourceID), classifications.fullyTransparentIDs.contains(sourceID) {
                 return item.withPreview(nil)
             }
             return acceptedPreviews[item.windowID].map { item.withPreview($0) } ?? item
@@ -3571,7 +3572,7 @@ final class SwitcherStore: ObservableObject {
 
     private func mergeMinimizedItems(_ snapshot: MinimizedWindowSnapshot, generation: Int) -> [CGWindowID] {
         guard isVisible, previewGeneration == generation else { return [] }
-        // The AX scan also supplies icon-only application fallbacks. They
+        // The AX scan also supplies application fallbacks. They
         // have isMinimized == false but still belong to the AX snapshot.
         let previousFallbackIDs = minimizedCache.applicationFallbackIDs
         let baseItems = items.filter { !$0.isMinimized && !previousFallbackIDs.contains($0.id) }

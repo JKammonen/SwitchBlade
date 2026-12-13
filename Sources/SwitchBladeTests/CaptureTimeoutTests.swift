@@ -31,6 +31,7 @@ enum CaptureTimeoutTests {
         ("CaptureInvalidation/storeForwardsLifecycleInvalidation", storeForwardsLifecycleInvalidation),
         ("SpaceChange/retains14VerifiedPreviewsAndRespectsProtection", retains14VerifiedPreviewsAndRespectsProtection),
         ("SpaceChange/fullscreenRoundTripWithWarmupKeepsPreviews", fullscreenRoundTripWithWarmupKeepsPreviews),
+        ("SpaceChange/verifiedFallbackDisplaysPreviousSpaceImage", verifiedFallbackDisplaysPreviousSpaceImage),
         ("SpaceChange/nextOpenDropsPreviousSpace", spaceChangeNextOpenDropsPreviousSpace),
         ("SpaceChange/visiblePanelReplacesPreviousSpace", spaceChangeVisiblePanelReplacesPreviousSpace),
         ("SpaceChange/releaseDuringTransitionUsesFreshTarget", spaceChangeReleaseUsesFreshTarget),
@@ -655,6 +656,40 @@ enum CaptureTimeoutTests {
             "previews from before the fullscreen Space must hydrate on the first open back")
         try expectNil(store.items.first { $0.id == 1 }?.preview)
         store.cancel()
+    }
+
+    @MainActor static func verifiedFallbackDisplaysPreviousSpaceImage() async throws {
+        let settings = SwitchBladeSettings.shared
+        let oldMode = settings.previewMode
+        settings.previewMode = .livePreviews
+        defer { settings.previewMode = oldMode }
+        let (store, catalog, _, _) = makeStore(activationWarmupWindow: -1)
+        defer { store.cancel() }
+        let image = makeRasterPreview()
+        catalog.visibleItems = [makeItem(id: 1, pid: 101), makeItem(id: 2, pid: 102)]
+        catalog.previewsToReturn = [1: image]
+        await openSwitcher(store)
+        for _ in 0..<100 where !store.items.contains(where: { $0.preview === image }) {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        try expect(store.items.contains { $0.preview === image })
+        store.cancel()
+
+        var fallback = makeItem(
+            id: SyntheticApplicationID.make(pid: 101, bundleIdentifier: nil, appName: "TestApp"),
+            pid: 101, title: "", canCapturePreview: false
+        )
+        fallback.retainedPreviewKey = .init(windowID: 1, ownerPID: 101)
+        catalog.visibleItems = [makeItem(id: 3, pid: 103), makeItem(id: 4, pid: 104)]
+        catalog.minimizedItems = [fallback]
+        catalog.previewsToReturn = [:]
+        await store.handleActiveSpaceChange()
+        await openSwitcher(store)
+        for _ in 0..<100 where !store.items.contains(where: { $0.id == fallback.id }) {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        try expect(store.items.first { $0.id == fallback.id }?.preview === image)
+        try expect(!catalog.captureWindowIDCalls.contains { $0.contains(fallback.id) })
     }
 
     @MainActor static func spaceChangeNextOpenDropsPreviousSpace() async throws {

@@ -17,7 +17,7 @@ enum PreviewCacheStoreTests {
         ("PreviewCache/liveRowsOutrankAbsentRowsForCapacity", liveRowsOutrankAbsentRowsForCapacity),
         ("PreviewCache/concretePixelsBoundedByCapacity", concretePixelsBoundedByCapacity),
         ("PreviewCache/hydrated_fallsBackTo_signature_whenBoundsChange", signatureFallback),
-        ("PreviewCache/applicationFallback_neverHydratesWindowPreview", applicationFallbackNeverHydratesWindowPreview),
+        ("PreviewCache/applicationFallback_requiresExactRetainedEvidence", applicationFallbackRequiresExactRetainedEvidence),
         ("PreviewCache/minimizedExactSignatureSurvivesVisiblePrune", minimizedExactSignatureSurvivesVisiblePrune),
         ("PreviewCache/minimizedWindowServerIDHydratesDuringVisibilityTransition", minimizedWindowServerIDHydratesDuringVisibilityTransition),
         ("PreviewCache/minimizedWindowServerIDSurvivesTitleChangeAndVisiblePrune", minimizedWindowServerIDSurvivesTitleChangeAndVisiblePrune),
@@ -294,7 +294,7 @@ enum PreviewCacheStoreTests {
         try expect(result.preview === img)
     }
 
-    @MainActor static func applicationFallbackNeverHydratesWindowPreview() throws {
+    @MainActor static func applicationFallbackRequiresExactRetainedEvidence() throws {
         let store = PreviewCacheStore()
         let original = makeItem(
             id: 1,
@@ -306,7 +306,7 @@ enum PreviewCacheStoreTests {
         let image = NSImage(size: .init(width: 4, height: 4))
         store.record([original.id: image], liveItems: [original])
 
-        let fallback = makeItem(
+        var fallback = makeItem(
             id: SyntheticApplicationID.make(
                 pid: original.pid,
                 bundleIdentifier: original.bundleIdentifier,
@@ -320,6 +320,23 @@ enum PreviewCacheStoreTests {
         )
 
         try expectNil(store.hydrated(fallback, liveItems: [fallback]).preview)
+        store.prepareForSpaceChange()
+        fallback.retainedPreviewKey = .init(windowID: original.id, ownerPID: original.pid)
+        let shown = store.hydrated(fallback, liveItems: [fallback])
+        try expect(shown.preview === image)
+        try expect(shown.isApplicationFallback && !shown.canCapturePreview)
+        try expect(shown.actionTarget.windowID == fallback.id)
+        var changed = shown.withFrontmostState(true)
+        try expect(changed.retainedPreviewKey == fallback.retainedPreviewKey)
+        changed.retainedPreviewKey = .init(windowID: original.id, ownerPID: 999)
+        try expect(!changed.hasSameScannedState(as: shown.withFrontmostState(true)))
+        try expectNil(store.hydrated(changed, liveItems: [changed]).preview)
+        changed.retainedPreviewKey = .init(windowID: 2, ownerPID: original.pid)
+        try expectNil(store.hydrated(changed, liveItems: [changed]).preview)
+        changed.retainedPreviewKey = nil
+        try expectNil(store.hydrated(changed, liveItems: [changed]).preview)
+        store.removeAll()
+        try expectNil(store.hydrated(shown, liveItems: [shown]).preview)
     }
 
     @MainActor static func minimizedExactSignatureSurvivesVisiblePrune() throws {

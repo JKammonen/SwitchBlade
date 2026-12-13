@@ -88,12 +88,22 @@ final class PreviewCacheStore {
     /// for ~100 ms. Window IDs are stable for the lifetime of the window in
     /// macOS, so there's no risk of showing the wrong window's image.
     func hydrated(_ item: WindowItem, liveItems: [WindowItem]) -> WindowItem {
+        if item.isApplicationFallback {
+            // Only the fresh AX-empty scan can supply a verified off-Space source.
+            // Never infer a window from the application, title or embedded image.
+            guard !item.isTitleRedacted, let key = item.retainedPreviewKey,
+                  transparentWindowIDs[key.windowID] != true,
+                  let cached = byID[key.windowID], cached.ownerPID == key.ownerPID else {
+                return item.withPreview(nil)
+            }
+            return item.withPreview(cached.image)
+        }
         // A visible non-capturable window (sharingState 0, allowed only for
         // Teams or AX-verified Outlook) must not show pixels captured while it was still shareable.
         // Minimized rows are never live-capturable; their privacy gate is the
         // title redaction above, and retained previews stay valid for them.
         guard transparentWindowIDs[item.windowID] != true,
-              !item.isTitleRedacted, !item.isApplicationFallback,
+              !item.isTitleRedacted,
               item.canCapturePreview || Self.minimizedRowMayShowRetainedPixels(item) else {
             return item.withPreview(nil)
         }

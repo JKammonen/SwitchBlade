@@ -54,6 +54,13 @@ struct WindowItem: Identifiable, Equatable {
     /// existing semantics.
     let windowOwnerPID: pid_t?
 
+    /// Fresh WindowServer evidence for display only. Never an action or capture target.
+    struct RetainedPreviewKey: Equatable, Sendable {
+        let windowID: CGWindowID
+        let ownerPID: pid_t
+    }
+    var retainedPreviewKey: RetainedPreviewKey? = nil
+
     var id: CGWindowID { windowID }
     var windowProcessIdentifier: pid_t { windowOwnerPID ?? pid }
     var isApplicationFallback: Bool { SyntheticApplicationID.isSynthetic(windowID) }
@@ -71,7 +78,7 @@ struct WindowItem: Identifiable, Equatable {
             && title == other.title && bounds == other.bounds && isFrontmostApp == other.isFrontmostApp
             && isMinimized == other.isMinimized && canCapturePreview == other.canCapturePreview
             && isTitleRedacted == other.isTitleRedacted && bundleIdentifier == other.bundleIdentifier
-            && windowOwnerPID == other.windowOwnerPID
+            && windowOwnerPID == other.windowOwnerPID && retainedPreviewKey == other.retainedPreviewKey
     }
 
     var displayTitle: String {
@@ -113,7 +120,8 @@ struct WindowItem: Identifiable, Equatable {
             preview: preview,
             icon: icon,
             bundleIdentifier: bundleIdentifier,
-            windowOwnerPID: windowOwnerPID
+            windowOwnerPID: windowOwnerPID,
+            retainedPreviewKey: retainedPreviewKey
         )
     }
 
@@ -131,7 +139,8 @@ struct WindowItem: Identifiable, Equatable {
             preview: preview,
             icon: icon,
             bundleIdentifier: bundleIdentifier,
-            windowOwnerPID: windowOwnerPID
+            windowOwnerPID: windowOwnerPID,
+            retainedPreviewKey: retainedPreviewKey
         )
     }
 }

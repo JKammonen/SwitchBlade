@@ -580,7 +580,7 @@ enum ApplicationFallbackPolicy {
 enum RememberedWindowFallbackPolicy {
     /// Some apps remove their minimized window from AXWindows even though the
     /// same concrete, shareable WindowServer row still exists off-screen. Only
-    /// restore an icon-only app row when every independent signal agrees; a
+    /// restore an app row when every independent signal agrees; a
     /// generic running-app fallback would pull unrelated background apps into
     /// the window-scoped selector.
     static func shouldInclude(
@@ -2526,21 +2526,21 @@ final class WindowCatalog: WindowSnapshotProviding, Sendable {
         hiddenAppTokens: Set<HiddenAppToken>
     ) -> [WindowItem] {
         let remembered = rememberedConcreteWindows.value.values.flatMap { $0 }
-        var addedHostPIDs = Set<pid_t>()
-
-        return remembered.compactMap { window in
+        var rows: [WindowItem] = []
+        var rowIndex: [pid_t: Int] = [:]
+        for window in remembered {
             guard axEmptyWindowProcessIdentifiers.contains(window.windowProcessIdentifier),
                   let resolution = applicationResolutionsByPID[window.windowProcessIdentifier],
                   resolution.hostProcessIdentifier == window.hostProcessIdentifier,
                   shouldIncludeApplication(resolution, hiddenAppTokens: hiddenAppTokens) else {
-                return nil
+                continue
             }
 
             let hostApplication = resolution.hostApplication
             if let rememberedBundleIdentifier = window.bundleIdentifier {
-                guard hostApplication.bundleIdentifier == rememberedBundleIdentifier else { return nil }
+                guard hostApplication.bundleIdentifier == rememberedBundleIdentifier else { continue }
             } else {
-                guard resolution.appName == window.appName else { return nil }
+                guard resolution.appName == window.appName else { continue }
             }
 
             let hasRetainedOffscreenWindow = sharingStateIndex.hasSafeRetainedOffscreenWindow(
@@ -2555,17 +2555,25 @@ final class WindowCatalog: WindowSnapshotProviding, Sendable {
                 isAlreadyRepresented: representedApplicationPIDs.contains(window.hostProcessIdentifier),
                 axWindowListIsEmpty: true,
                 hasRetainedOffscreenWindow: hasRetainedOffscreenWindow
-            ),
-                  addedHostPIDs.insert(window.hostProcessIdentifier).inserted else {
-                return nil
+            ) else {
+                continue
             }
 
-            return applicationFallbackItem(
+            // One application action cannot identify which of several windows to show.
+            if let index = rowIndex[window.hostProcessIdentifier] {
+                rows[index].retainedPreviewKey = nil
+                continue
+            }
+            var row = applicationFallbackItem(
                 application: hostApplication,
                 appName: resolution.appName,
                 frontmostPID: frontmostPID
             )
+            row.retainedPreviewKey = .init(windowID: window.windowID, ownerPID: window.windowProcessIdentifier)
+            rowIndex[window.hostProcessIdentifier] = rows.count
+            rows.append(row)
         }
+        return rows
     }
 
     private func minimizedItems(
@@ -3045,7 +3053,7 @@ enum SyntheticWindowID {
 
 /// Stable-for-launch identity for an app that is running but has no eligible
 /// window row in the current scope. The `01` high-bit namespace keeps these
-/// icon-only rows distinct from both real and AX-minimized window identifiers.
+/// application rows distinct from both real and AX-minimized window identifiers.
 enum SyntheticApplicationID {
     private static let namespaceMask: UInt32 = 0xC000_0000
     private static let namespace: UInt32 = 0x4000_0000
