@@ -47,6 +47,8 @@ final class InstanceLifecycle {
 
     /// Read while a quit is pending; quit proceeds once idle or after the cap.
     var isIdle: () -> Bool = { true }
+    /// Catalog observations include windows with no MRU rank.
+    var windowsForHandoff: () -> [RememberedConcreteWindow] = { [] }
     /// Concrete window ranks, most recent first, for the handoff.
     var ranksForHandoff: () -> [RelaunchHandoff.Rank] = { [] }
     /// Called once when the published bundle no longer matches this process.
@@ -158,9 +160,13 @@ final class InstanceLifecycle {
     /// Called from `applicationWillTerminate`.
     func writeHandoff() {
         guard let boot = ProcessIdentity.bootSessionUUID() else { return }
-        let handoff = RelaunchHandoff.make(
+        let owners = RelaunchHandoff.currentWindowOwners()
+        var handoff = RelaunchHandoff.make(
             bootSessionUUID: boot, now: Date(), ranks: ranksForHandoff(),
-            windowOwners: RelaunchHandoff.currentWindowOwners(), startTime: ProcessIdentity.startTime(of:)
+            windowOwners: owners, startTime: ProcessIdentity.startTime(of:)
+        )
+        handoff.observations = RelaunchHandoff.verifiedObservations(
+            windowsForHandoff(), owners: owners, startTime: ProcessIdentity.startTime(of:)
         )
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .secondsSince1970
@@ -179,19 +185,21 @@ final class InstanceLifecycle {
         windowOwners: [CGWindowID: pid_t] = RelaunchHandoff.currentWindowOwners(),
         startTime: (pid_t) -> ProcessIdentity.StartTime? = ProcessIdentity.startTime(of:),
         bootSessionUUID: String? = ProcessIdentity.bootSessionUUID()
-    ) -> (entries: [RelaunchHandoff.Entry], rejection: RelaunchHandoff.Rejection?, receipt: Data?) {
-        guard let data = try? Data(contentsOf: paths.handoff) else { return ([], .missing, nil) }
+    ) -> (entries: [RelaunchHandoff.Entry], rejection: RelaunchHandoff.Rejection?, receipt: Data?,
+          windows: [RememberedConcreteWindow]) {
+        guard let data = try? Data(contentsOf: paths.handoff) else { return ([], .missing, nil, []) }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .secondsSince1970
         guard let handoff = try? decoder.decode(RelaunchHandoff.self, from: data) else {
             try? FileManager.default.removeItem(at: paths.handoff)
-            return ([], .unreadable, nil)
+            return ([], .unreadable, nil, [])
         }
         if let rejection = handoff.validate(bootSessionUUID: bootSessionUUID, now: now) {
             try? FileManager.default.removeItem(at: paths.handoff)
-            return ([], rejection, nil)
+            return ([], rejection, nil, [])
         }
-        return (RelaunchHandoff.restorableEntries(handoff.entries, windowOwners: windowOwners, startTime: startTime), nil, data)
+        let ranks = RelaunchHandoff.restorableEntries(handoff.entries, windowOwners: windowOwners, startTime: startTime)
+        return (ranks, nil, data, handoff.restoredWindows(validRanks: ranks, owners: windowOwners, startTime: startTime))
     }
 
     // MARK: - Replacement outside build-app.sh

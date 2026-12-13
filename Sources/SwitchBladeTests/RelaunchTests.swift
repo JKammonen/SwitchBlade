@@ -15,6 +15,8 @@ enum RelaunchTests {
         ("Relaunch/spawnedShellInheritsNoLock", spawnedShellInheritsNoLock),
         ("Relaunch/quitWaitsForIdleAtMostThreeSeconds", quitWaitsForIdle),
         ("Relaunch/store_idleGateWaitsForDetachedWindowAction", storeIdleGate),
+        ("Relaunch/otherSpaceCatalogSurvivesWithoutRanks", otherSpaceCatalogSurvivesWithoutRanks),
+        ("Relaunch/legacyCatalogRequiresVerifiedConcreteRank", legacyCatalogRequiresVerifiedConcreteRank),
         ("Relaunch/handoffKeepsMinimizedAndOtherSpaceRanksWithoutTitles", handoffKeepsAllRanks),
         ("Relaunch/takeHandoffRestoresOnlyUnchangedOwnersOnce", takeHandoffRestoresOnlyUnchanged),
         ("Relaunch/takeHandoffRejectsStaleForeignAndCorrupt", takeHandoffRejects),
@@ -154,6 +156,60 @@ enum RelaunchTests {
             pid == 600 ? ProcessIdentity.StartTime(seconds: 9, microseconds: 9) : start
         }
         try expectEqual(restored.map(\.windowID), [5, nil, 9], "a synthetic row of a restarted owner is dropped")
+    }
+
+    @MainActor static func otherSpaceCatalogSurvivesWithoutRanks() throws {
+        let paths = temporaryPaths()
+        let catalog = WindowCatalog()
+        func window(_ id: UInt32, owner: pid_t = 100) -> RememberedConcreteWindow {
+            RememberedConcreteWindow(windowID: id, hostProcessIdentifier: 100,
+                windowProcessIdentifier: owner, appName: "Example", bundleIdentifier: "org.example")
+        }
+        let first = window(1)
+        let second = window(2, owner: 200)
+        catalog.mergeRememberedWindows([first])
+        catalog.mergeRememberedWindows([second])
+        catalog.mergeRememberedWindows([second])
+        try expectEqual(catalog.rememberedWindows, [second, first])
+        let owners: [CGWindowID: pid_t] = [1: 100, 2: 200, 3: 999]
+        var handoff = RelaunchHandoff(version: RelaunchHandoff.currentVersion, bootSessionUUID: "boot",
+                                      createdAt: Date(), entries: [])
+        handoff.observations = RelaunchHandoff.verifiedObservations(
+            catalog.rememberedWindows + [window(3), window(4)], owners: owners, startTime: { _ in start })
+        try expectEqual(handoff.observations?.count, 2)
+        try write(handoff, to: paths)
+        func restore(_ live: [CGWindowID: pid_t], restarted: pid_t? = nil,
+                     boot: String = "boot") -> [RememberedConcreteWindow] {
+            let fresh = WindowCatalog()
+            let result = InstanceLifecycle.takeHandoff(paths: paths, windowOwners: live,
+                startTime: { $0 == restarted ? nil : start }, bootSessionUUID: boot)
+            fresh.mergeRememberedWindows(result.windows)
+            return result.entries.isEmpty ? fresh.rememberedWindows : []
+        }
+        try expectEqual(restore(owners), [second, first])
+        try expectEqual(restore([1: 100, 2: 999]), [first])
+        try expectEqual(restore([2: 200]), [second])
+        try expectEqual(restore(owners, restarted: 200), [first])
+        try expect(restore(owners, restarted: 100).isEmpty)
+        try expect(restore(owners, boot: "other").isEmpty)
+        catalog.mergeRememberedWindows((1...45).map { window(UInt32($0)) })
+        try expectEqual(catalog.rememberedWindows.count, 32)
+    }
+
+    @MainActor static func legacyCatalogRequiresVerifiedConcreteRank() throws {
+        let paths = temporaryPaths()
+        let synthetic = SyntheticWindowID.make(pid: 100, index: 0, title: "")
+        let app = SyntheticApplicationID.make(pid: 100, bundleIdentifier: nil, appName: "Test")
+        let handoff = RelaunchHandoff(version: RelaunchHandoff.currentVersion, bootSessionUUID: "boot",
+            createdAt: Date(), entries: [1, 2, synthetic, app].map { entry($0, owner: 100) })
+        try write(handoff, to: paths)
+        let result = InstanceLifecycle.takeHandoff(paths: paths, windowOwners: [1: 100, 2: 101, synthetic: 100, app: 100],
+            startTime: { _ in start }, bootSessionUUID: "boot")
+        try expectEqual(result.windows.map(\.windowID), [1])
+        var current = handoff
+        current.observations = []
+        try expect(current.restoredWindows(validRanks: handoff.entries, owners: [1: 100],
+                                          startTime: { _ in start }).isEmpty)
     }
 
     private static func write(_ handoff: RelaunchHandoff, to paths: LifecyclePaths) throws {

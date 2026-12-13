@@ -496,7 +496,15 @@ See `AGENTS.md` for the full list with rationale. Headlines:
     owners from WindowServer's full list (minimized and other-Space windows
     keep rank), synthetic minimized rows with the owner the switcher knows
     (restored only if that process kept its start time), app-level ranks as
-    app identity. The next launch consumes it once (< 120 s, same boot).
+    app identity. The next launch consumes it once (within 120 s, same boot).
+    The optional v4 observations array keeps up to 32 concrete windows per
+    host across partial Space snapshots, independent of MRU rank. Restore
+    requires matching WindowServer ownership and unchanged owner and host
+    process start times. Older v4 handoffs can seed direct owners from verified
+    concrete ranks only. The first AX scan prioritizes verified offscreen
+    candidates before cursor rotation. Display still requires fresh evidence
+    through RememberedWindowFallbackPolicy. Cold launches without a valid
+    handoff cannot infer membership from arbitrary offscreen surfaces.
   - Previews are never persisted, so every launch (also each relaunch by the
     script) warms previews for every capturable window in scope, not the
     routine four: the first open after a relaunch showed 4/12 cached before.

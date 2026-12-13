@@ -191,14 +191,17 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private func startLifecycle() {
         guard let lifecycle else { return }
         lifecycle.isIdle = { [weak self] in self?.store.isIdleForRelaunch ?? false }
+        lifecycle.windowsForHandoff = { [weak self] in self?.windowCatalog.rememberedWindows ?? [] }
         lifecycle.ranksForHandoff = { [weak self] in self?.store.relaunchRanks() ?? [] }
         lifecycle.onReplacementDetected = { [weak self] in
             self?.menuBarController?.showRestartRequired { [weak lifecycle] in lifecycle?.restartFromMenu() }
         }
         let taken = InstanceLifecycle.takeHandoff(paths: .standard)
+        windowCatalog.mergeRememberedWindows(taken.windows)
         let restored = store.applyRelaunchRanks(taken.entries)
         PerformanceDiagnostics.record("lifecycle_launch_ready", fields: [
             "handoff_rejection": .string(taken.rejection?.rawValue ?? "none"),
+            "restored_windows": .int(taken.windows.count),
             "restored_ranks": .int(restored),
             "ready_marker": .bool(lifecycle.writeReadyMarker(handoffReceipt: taken.receipt))
         ])

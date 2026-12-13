@@ -434,6 +434,9 @@ enum WindowEligibilityPolicyTests {
             [100, 203, 202, 201]
         )
         try expectEqual(ordered[1].hostProcessIdentifier, 100)
+        let afterLaunch = MinimizedAXScanPlan.ordered(
+            ordered, windowServerProcessIdentifiers: [202], retainedOffscreenOwners: [203])
+        try expectEqual(afterLaunch.map(\.windowProcessIdentifier), [203, 100, 202, 201])
     }
 
     @MainActor static func partialResultsRetainOnlyUnresolvedOwners() throws {

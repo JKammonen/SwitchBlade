@@ -146,6 +146,54 @@ struct RelaunchHandoff: Codable, Equatable, Sendable {
     /// Most recent first.
     let entries: [Entry]
 
+    // Separate from rank order: a window need never have been selected.
+    // Missing only for earlier v4 writers, which provided ranks alone.
+    struct Observation: Codable, Equatable, Sendable {
+        let window: RememberedConcreteWindow
+        let ownerStart: ProcessIdentity.StartTime
+        let hostStart: ProcessIdentity.StartTime
+    }
+    var observations: [Observation]? = nil
+
+    static func verifiedObservations(
+        _ windows: [RememberedConcreteWindow], owners: [CGWindowID: pid_t],
+        startTime: (pid_t) -> ProcessIdentity.StartTime?
+    ) -> [Observation] {
+        windows.compactMap { window in
+            let id = window.windowID
+            let owner = window.windowProcessIdentifier
+            guard id != 0, !SyntheticWindowID.isSynthetic(id), !SyntheticApplicationID.isSynthetic(id),
+                  owners[id] == owner, let ownerStart = startTime(owner),
+                  let hostStart = (owner == window.hostProcessIdentifier
+                      ? ownerStart : startTime(window.hostProcessIdentifier)) else { return nil }
+            return Observation(window: window, ownerStart: ownerStart, hostStart: hostStart)
+        }
+    }
+
+    func restoredWindows(validRanks: [Entry], owners: [CGWindowID: pid_t],
+                         startTime: (pid_t) -> ProcessIdentity.StartTime?) -> [RememberedConcreteWindow] {
+        if let observations {
+            return observations.compactMap { observation in
+                let window = observation.window
+                guard owners[window.windowID] == window.windowProcessIdentifier,
+                      !SyntheticWindowID.isSynthetic(window.windowID),
+                      !SyntheticApplicationID.isSynthetic(window.windowID), window.windowID != 0,
+                      startTime(window.windowProcessIdentifier) == observation.ownerStart,
+                      startTime(window.hostProcessIdentifier) == observation.hostStart else { return nil }
+                return window
+            }
+        }
+        // Older builds lack host evidence. Only direct owners with a matching
+        // live bundle can pass the subsequent catalog checks.
+        return validRanks.compactMap { rank in
+            guard let id = rank.windowID, id != 0, let owner = rank.ownerPID,
+                  rank.ownerStart != nil, owners[id] == owner,
+                  !SyntheticWindowID.isSynthetic(id), !SyntheticApplicationID.isSynthetic(id) else { return nil }
+            return RememberedConcreteWindow(windowID: id, hostProcessIdentifier: owner,
+                windowProcessIdentifier: owner, appName: rank.appIdentity, bundleIdentifier: rank.appIdentity)
+        }
+    }
+
     enum Rejection: String, Error, Sendable {
         case missing, unreadable, wrongVersion, otherBootSession, expired
     }

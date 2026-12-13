@@ -602,7 +602,7 @@ enum RememberedWindowFallbackPolicy {
     }
 }
 
-private struct RememberedConcreteWindow: Equatable, Sendable {
+struct RememberedConcreteWindow: Codable, Equatable, Sendable {
     let windowID: CGWindowID
     let hostProcessIdentifier: pid_t
     let windowProcessIdentifier: pid_t
@@ -2481,39 +2481,41 @@ final class WindowCatalog: WindowSnapshotProviding, Sendable {
         )
     }
 
+    var rememberedWindows: [RememberedConcreteWindow] {
+        rememberedConcreteWindows.value.values.flatMap { $0 }
+    }
+
+    /// Keep observations across partial Space snapshots. Membership alone never
+    /// authorizes a tile: the AX scan checks the live WindowServer row again.
+    func mergeRememberedWindows(_ observations: [RememberedConcreteWindow],
+                                runningApplicationsByPID: [pid_t: NSRunningApplication]? = nil) {
+        let grouped = Dictionary(grouping: observations, by: \.hostProcessIdentifier)
+        rememberedConcreteWindows.withValue { remembered in
+            if let running = runningApplicationsByPID {
+                remembered = remembered.filter { pid, windows in
+                    guard let app = running[pid], !app.isTerminated, let first = windows.first else { return false }
+                    return first.bundleIdentifier.map { app.bundleIdentifier == $0 }
+                        ?? (app.localizedName == first.appName)
+                }
+            }
+            for (pid, windows) in grouped {
+                var seen = Set<CGWindowID>()
+                let candidates = windows + (remembered[pid] ?? [])
+                remembered[pid] = Array(candidates.filter { seen.insert($0.windowID).inserted }.prefix(32))
+            }
+        }
+    }
+
     private func rememberConcreteWindows(
         _ items: [WindowItem],
         runningApplicationsByPID: [pid_t: NSRunningApplication]
     ) {
-        let rememberedByPID = Dictionary(grouping: items, by: \.pid).mapValues { appItems in
-            appItems.prefix(32).map { item in
-                RememberedConcreteWindow(
-                    windowID: item.windowID,
-                    hostProcessIdentifier: item.pid,
-                    windowProcessIdentifier: item.windowProcessIdentifier,
-                    appName: item.appName,
-                    bundleIdentifier: item.bundleIdentifier
-                )
-            }
+        let observations = items.map { item in
+            RememberedConcreteWindow(windowID: item.windowID, hostProcessIdentifier: item.pid,
+                windowProcessIdentifier: item.windowProcessIdentifier, appName: item.appName,
+                bundleIdentifier: item.bundleIdentifier)
         }
-
-        rememberedConcreteWindows.withValue { remembered in
-            remembered = remembered.filter { pid, windows in
-                guard let application = runningApplicationsByPID[pid],
-                      !application.isTerminated else {
-                    return false
-                }
-                return windows.contains { window in
-                    if let bundleIdentifier = window.bundleIdentifier {
-                        return application.bundleIdentifier == bundleIdentifier
-                    }
-                    return application.localizedName == window.appName
-                }
-            }
-            for (pid, windows) in rememberedByPID {
-                remembered[pid] = windows
-            }
-        }
+        mergeRememberedWindows(observations, runningApplicationsByPID: runningApplicationsByPID)
     }
 
     private func rememberedWindowFallbackItems(
@@ -2525,7 +2527,7 @@ final class WindowCatalog: WindowSnapshotProviding, Sendable {
         frontmostPID: pid_t?,
         hiddenAppTokens: Set<HiddenAppToken>
     ) -> [WindowItem] {
-        let remembered = rememberedConcreteWindows.value.values.flatMap { $0 }
+        let remembered = rememberedWindows
         var rows: [WindowItem] = []
         var rowIndex: [pid_t: Int] = [:]
         for window in remembered {
@@ -2625,9 +2627,18 @@ final class WindowCatalog: WindowSnapshotProviding, Sendable {
                 activationPolicy: resolution.windowApplication.activationPolicy
             )
         }
+        // The first scan after launch may exhaust its time budget. Prioritize
+        // live offscreen candidates before applying the normal fairness cursor.
+        let retainedOwners: Set<pid_t> = scope == .currentSpace
+            ? Set(rememberedWindows.compactMap { window in
+                sharingStateIndex.hasSafeRetainedOffscreenWindow(
+                    windowID: window.windowID, ownerPID: window.windowProcessIdentifier
+                ) ? window.windowProcessIdentifier : nil
+            }) : []
         let priorityScanCandidates = MinimizedAXScanPlan.ordered(
             unorderedScanCandidates,
-            windowServerProcessIdentifiers: sharingStateIndex.windowProcessIdentifiers
+            windowServerProcessIdentifiers: sharingStateIndex.windowProcessIdentifiers,
+            retainedOffscreenOwners: retainedOwners
         )
         let progress = minimizedScanProgress.value
         let offset = priorityScanCandidates.isEmpty ? 0 : progress.appOffset % priorityScanCandidates.count

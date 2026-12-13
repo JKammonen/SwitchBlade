@@ -21,9 +21,13 @@ enum MinimizedAXScanPlan {
     /// by dozens of empty standalone accessory applications.
     static func ordered(
         _ candidates: [MinimizedAXScanCandidate],
-        windowServerProcessIdentifiers: Set<pid_t>
+        windowServerProcessIdentifiers: Set<pid_t>,
+        retainedOffscreenOwners: Set<pid_t> = []
     ) -> [MinimizedAXScanCandidate] {
         candidates.enumerated().sorted { lhs, rhs in
+            let leftRetained = retainedOffscreenOwners.contains(lhs.element.windowProcessIdentifier)
+            let rightRetained = retainedOffscreenOwners.contains(rhs.element.windowProcessIdentifier)
+            if leftRetained != rightRetained { return leftRetained }
             let lhsPriority = priority(
                 for: lhs.element,
                 windowServerProcessIdentifiers: windowServerProcessIdentifiers
