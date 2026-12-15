@@ -54,7 +54,7 @@ struct WindowItem: Identifiable, Equatable {
     /// existing semantics.
     let windowOwnerPID: pid_t?
 
-    /// Fresh WindowServer evidence for display only. Never an action or capture target.
+    /// Exact preview source for cache lookup and validated launch capture. Never an action target.
     struct RetainedPreviewKey: Equatable, Sendable {
         let windowID: CGWindowID
         let ownerPID: pid_t

@@ -78,6 +78,7 @@ enum SwitcherStoreTests {
         ("Store/previewCapture_limitsDeferredBatch", previewCapture_limitsDeferredBatch),
         ("Store/previewCapture_slowPriorityDoesNotDelayOtherWindows", previewCaptureSlowPriorityDoesNotDelayOtherWindows),
         ("Store/previewCapture_skipsCachedDeferredItems", previewCapture_skipsCachedDeferredItems),
+        ("Store/launchWarmsVerifiedOffSpacePreview", launchWarmsVerifiedOffSpacePreview),
         ("Store/warmPreviewCache_populatesFirstOpen", warmPreviewCache_populatesFirstOpen),
         ("Store/warmPreviewCache_primesHiddenDisplayItems", warmPreviewCache_primesHiddenDisplayItems),
         ("Store/warmPreviewCache_limitsBackgroundCaptureBatch", warmPreviewCache_limitsBackgroundCaptureBatch),
@@ -2096,6 +2097,30 @@ enum SwitcherStoreTests {
             [CGWindowID(2), CGWindowID(1)], (3...10).map(CGWindowID.init)
         ]))
         try expectEqual(catalog.captureWindowIDCalls[3], [CGWindowID(13), CGWindowID(14)])
+    }
+
+    @MainActor static func launchWarmsVerifiedOffSpacePreview() async throws {
+        let settings = SwitchBladeSettings.shared
+        let oldMode = settings.previewMode
+        settings.previewMode = .livePreviews
+        defer { settings.previewMode = oldMode }
+        let (store, catalog, _, _) = makeStore()
+        defer { store.cancel() }
+        var remote = spaceApp(200)
+        remote.retainedPreviewKey = .init(windowID: 22, ownerPID: 201)
+        catalog.visibleItems = [makeItem(id: 1, pid: 100, isFrontmostApp: true)]
+        catalog.offSpaceCandidates = true
+        catalog.openingFallbacks = [remote, spaceApp(300)]
+        catalog.minimizedItems = catalog.openingFallbacks
+        catalog.minimizedSnapshotDelayNanoseconds = 200_000_000
+        let image = NSImage(size: NSSize(width: 10, height: 10))
+        catalog.previewsToReturn = [22: image]
+        await store.warmPreviewCache(context: "launch", limit: nil)
+        try expectEqual(catalog.allowedOffscreenWindowIDCalls.filter { !$0.isEmpty }, [Set([22])])
+        try expect(!catalog.captureWindowIDCalls.flatMap { $0 }.contains(remote.windowID))
+        await openSwitcher(store)
+        try expect(store.items.first(where: { $0.pid == 200 })?.preview === image)
+        try expectNil(store.items.first(where: { $0.pid == 300 })?.preview)
     }
 
     @MainActor static func warmPreviewCache_populatesFirstOpen() async throws {

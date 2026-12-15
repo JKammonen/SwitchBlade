@@ -122,6 +122,11 @@ final class MockWindowCatalog: WindowSnapshotProviding, @unchecked Sendable {
         )
     }
 
+    func captureRetainedPreviews(owners: [CGWindowID: pid_t]) async -> [CGWindowID: NSImage] {
+        await capturePreviews(for: owners.keys.sorted(), maxCount: nil, maxConcurrentCaptures: 4,
+                              allowedOffscreenWindowIDs: Set(owners.keys))
+    }
+
     func capturePreviews(
         for windowIDs: [CGWindowID],
         maxCount: Int?,

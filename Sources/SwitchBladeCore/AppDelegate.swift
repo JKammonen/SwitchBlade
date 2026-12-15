@@ -237,7 +237,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             // launch) is healed too.
             Logger.capture.info("Screen Recording newly granted — warming SCKit cache")
             Task { @MainActor [weak self] in
-                await self?.warmCaptureCaches(context: "screen recording granted")
+                await self?.warmCaptureCaches(context: "screen recording granted", allPreviews: true)
             }
         }
         lastKnownHadScreenRecording = state.hasScreenRecording

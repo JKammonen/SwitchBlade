@@ -169,7 +169,8 @@ final class PreviewCacheStore {
     func record(
         _ previews: [CGWindowID: NSImage],
         liveItems: [WindowItem],
-        classifications: PreviewFrameClassifications? = nil
+        classifications: PreviewFrameClassifications? = nil,
+        retainedOwners: [CGWindowID: pid_t] = [:]
     ) -> [CGWindowID: NSImage] {
         // A visible-only capture can omit a minimized same-title sibling.
         // Remember observed ambiguity across partial snapshots for a bounded time.
@@ -180,14 +181,16 @@ final class PreviewCacheStore {
             for item in group { bySignature[signature(for: item)] = nil }
         }
         // Promote returning live entries before insertion can evict them.
-        keepOnlyLive(liveItems)
+        keepOnlyLive(liveItems, retainedIDs: Set(retainedOwners.keys))
         guard !previews.isEmpty else { return [:] }
         let itemsByID = Dictionary(liveItems.map { ($0.windowID, $0) }, uniquingKeysWith: { first, _ in first })
         let singleWindowAppIdentities = Self.singleWindowAppIdentities(in: liveItems, appIdentity: appIdentity(for:))
         var accepted: [CGWindowID: NSImage] = [:]
         for (windowID, image) in previews {
             let quality = classifications?.quality(for: windowID) ?? Self.frameQuality(image)
-            guard let item = itemsByID[windowID] else {
+            let item = itemsByID[windowID]
+            let retainedOwner = retainedOwners[windowID]
+            guard item != nil || retainedOwner != nil else {
                 // The row left `liveItems` while its capture was in flight. Its
                 // concrete pixels are retained, so a protected-content signal
                 // must still clear them.
@@ -201,7 +204,7 @@ final class PreviewCacheStore {
                 // Outlook can return transparent pixels while showing protected
                 // mail. Do not retain or resurrect the previous window content.
                 invalidateCapturedWindow(windowID)
-                invalidate([item])
+                if let item { invalidate([item]) }
                 transparentWindowIDs[windowID] = true
                 continue
             }
@@ -231,6 +234,14 @@ final class PreviewCacheStore {
             }
             whiteDeferredIDs.remove(windowID)
             transparentWindowIDs[windowID] = nil
+            if let retainedOwner {
+                // A fallback has no document identity. Do not populate app or title aliases.
+                byID[windowID] = CachedPreview(windowID: windowID, image: image, ownerPID: retainedOwner,
+                                               bounds: .zero, capturedAt: now())
+                accepted[windowID] = image
+                continue
+            }
+            guard let item else { continue }
             let cached = CachedPreview(windowID: windowID, image: image, ownerPID: item.windowProcessIdentifier,
                 bounds: item.bounds, capturedAt: now())
             byID[windowID] = cached
@@ -304,8 +315,8 @@ final class PreviewCacheStore {
         transparentWindowIDs.keepOnly([])
     }
 
-    private func keepOnlyLive(_ items: [WindowItem]) {
-        let liveWindowIDs = Set(items.map(\.windowID))
+    private func keepOnlyLive(_ items: [WindowItem], retainedIDs: Set<CGWindowID> = []) {
+        let liveWindowIDs = Set(items.map(\.windowID)).union(retainedIDs)
         // byID is deliberately not pruned here (see `record`): a round trip
         // through a fullscreen app's Space used to drop every other window's
         // preview, leaving placeholders on the first open back. Live entries

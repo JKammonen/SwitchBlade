@@ -57,6 +57,7 @@ protocol WindowSnapshotProviding: Sendable {
     /// Resolves the AX-focused window of `pid` against a fresh visible
     /// snapshot. nil when AX fails or the match is ambiguous.
     func focusedWindowItem(pid: pid_t) -> WindowItem?
+    func captureRetainedPreviews(owners: [CGWindowID: pid_t]) async -> [CGWindowID: NSImage]
     func capturePreviews(
         for windowIDs: [CGWindowID],
         maxCount: Int?,
@@ -76,6 +77,7 @@ protocol WindowSnapshotProviding: Sendable {
 }
 
 extension WindowSnapshotProviding {
+    func captureRetainedPreviews(owners: [CGWindowID: pid_t]) async -> [CGWindowID: NSImage] { [:] }
     func hasOffSpaceCandidates(excluding hosts: Set<pid_t>) -> Bool { false }
     func verifiedOpeningFallbacks(excluding hosts: Set<pid_t>) async -> [WindowItem] { [] }
 

@@ -509,9 +509,13 @@ See `AGENTS.md` for the full list with rationale. Headlines:
     candidates before cursor rotation. Display still requires fresh evidence
     through RememberedWindowFallbackPolicy. Cold launches without a valid
     handoff cannot infer membership from arbitrary offscreen surfaces.
-  - Previews are never persisted, so every launch (also each relaunch by the
-    script) warms previews for every capturable window in scope, not the
-    routine four: the first open after a relaunch showed 4/12 cached before.
+  - Previews stay in memory. Launch warms visible windows first, then checks
+    restored off-Space hosts through the opening AX and WindowServer gates.
+    Capture only verified concrete IDs with matching owners and stable sharing
+    state. Cache those pixels by ID and owner only. A second background pass
+    can recover cold AX or deferred white frames. See `launch_retained_previews`
+    and `Store/launchWarmsVerifiedOffSpacePreview`. Routine warmups keep the
+    four-window budget once launch completes.
   - The ready marker uses the kernel's mapped-image inode
     (`LaunchIdentity.capture()` first in `main`).
   - A replacement outside the script cannot be prevented: it is detected

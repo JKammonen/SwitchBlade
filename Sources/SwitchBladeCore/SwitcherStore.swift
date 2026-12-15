@@ -131,6 +131,7 @@ final class SwitcherStore: ObservableObject {
     private var panelShowTimer: PanelShowTimer?
     private var panelShowScheduleID = 0
     private var previewWarmupTask: Task<Void, Never>?
+    private var launchPreviewsPending = false
     private var focusedRankUpgradeTask: Task<Void, Never>?
     private var backgroundedFocusRankTask: Task<Void, Never>?
     /// External app use must survive a panel open. App history is recorded
@@ -645,7 +646,18 @@ final class SwitcherStore: ObservableObject {
         let windowIDs = stabilizedItems
             .filter { !$0.isMinimized && $0.canCapturePreview }
             .map(\.windowID)
-        let initialWindowIDs = limit.map { Array(windowIDs.prefix($0)) } ?? windowIDs
+        if limit == nil { launchPreviewsPending = true }
+        let initialWindowIDs = launchPreviewsPending ? windowIDs : Array(windowIDs.prefix(limit ?? windowIDs.count))
+        await warmVisiblePreviews(initialWindowIDs, cacheItems: cacheItems, generation: generation, context: context)
+        guard launchPreviewsPending, !Task.isCancelled, settingsGeneration == generation,
+              !isVisible, !isSwitching else { return }
+        await warmRetainedPreviews(visible: stabilizedItems, generation: generation)
+        guard !Task.isCancelled, settingsGeneration == generation, !isVisible, !isSwitching else { return }
+        launchPreviewsPending = false
+    }
+
+    private func warmVisiblePreviews(_ initialWindowIDs: [CGWindowID], cacheItems: [WindowItem],
+                                     generation: Int, context: String) async {
         guard !initialWindowIDs.isEmpty else { return }
         guard !Task.isCancelled else { return }
 
@@ -676,6 +688,40 @@ final class SwitcherStore: ObservableObject {
         Logger.switcher.info(
             "Preview cache warmup (\(context, privacy: .public)): \(acceptedPreviews.count, privacy: .public)/\(initialWindowIDs.count, privacy: .public) in \(ms, format: .fixed(precision: 1), privacy: .public) ms"
         )
+    }
+
+    /// Relaunch restores observations, never pixels. Verify membership afresh
+    /// without adding synthetic rows to the visible snapshot or changing MRU.
+    private func warmRetainedPreviews(visible: [WindowItem], generation: Int) async {
+        let hosts = Set(visible.map(\.pid))
+        guard catalog.hasOffSpaceCandidates(excluding: hosts) else { return }
+        // A cold AX lookup can exhaust the opening deadline. Retry once off
+        // the interaction path, also covering deferred first-white frames.
+        for attempt in 1...2 {
+            let rows = await catalog.verifiedOpeningFallbacks(excluding: hosts)
+            guard !Task.isCancelled, settingsGeneration == generation, !isVisible, !isSwitching else { return }
+            var owners: [CGWindowID: pid_t] = [:]
+            for row in rows where row.isApplicationFallback && !row.isTitleRedacted {
+                guard let key = row.retainedPreviewKey,
+                      previewCache.hydrated(row, liveItems: rows).preview == nil else { continue }
+                owners[key.windowID] = key.ownerPID
+            }
+            if !owners.isEmpty {
+                let previews = await catalog.captureRetainedPreviews(owners: owners)
+                let classifications = await PreviewCacheStore.classifyCapturedFrames(previews)
+                guard !Task.isCancelled, settingsGeneration == generation, !isVisible, !isSwitching else { return }
+                recordRejectedBlankFrames(classifications)
+                let accepted = previewCache.record(previews, liveItems: visible,
+                    classifications: classifications, retainedOwners: owners)
+                PerformanceDiagnostics.record("launch_retained_previews", fields: [
+                    "requested": .int(owners.count), "accepted": .int(accepted.count), "attempt": .int(attempt)
+                ])
+                let resolvedHosts = hosts.union(rows.map(\.pid))
+                if accepted.count == owners.count, !catalog.hasOffSpaceCandidates(excluding: resolvedHosts) { return }
+            }
+            guard attempt == 1, !Task.isCancelled else { return }
+            do { try await Task.sleep(nanoseconds: 80_000_000) } catch { return }
+        }
     }
 
     /// Moves the selection while the panel is visible. The cold-open path lives
@@ -2656,6 +2702,7 @@ final class SwitcherStore: ObservableObject {
     }
 
     private func schedulePreviewCacheWarmup(context: String, delayNanoseconds: UInt64, limit: Int? = 4) {
+        if limit == nil { launchPreviewsPending = true }
         previewWarmupTask?.cancel()
         previewWarmupTask = Task { @MainActor [weak self] in
             if delayNanoseconds > 0 {

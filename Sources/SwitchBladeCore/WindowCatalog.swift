@@ -2098,11 +2098,27 @@ final class WindowCatalog: WindowSnapshotProviding, Sendable {
         return (axString(kAXTitleAttribute, on: window), axFrame(on: window))
     }
 
+    func captureRetainedPreviews(owners: [CGWindowID: pid_t]) async -> [CGWindowID: NSImage] {
+        guard !owners.isEmpty else { return [:] }
+        return await captureBatch(for: owners.keys.sorted(), maxCount: nil,
+            maxConcurrentCaptures: min(4, owners.count), allowedOffscreenWindowIDs: Set(owners.keys),
+            retainedOwners: owners)
+    }
+
     func capturePreviews(
+        for windowIDs: [CGWindowID], maxCount: Int?, maxConcurrentCaptures: Int,
+        allowedOffscreenWindowIDs: Set<CGWindowID>
+    ) async -> [CGWindowID: NSImage] {
+        await captureBatch(for: windowIDs, maxCount: maxCount, maxConcurrentCaptures: maxConcurrentCaptures,
+                           allowedOffscreenWindowIDs: allowedOffscreenWindowIDs, retainedOwners: [:])
+    }
+
+    private func captureBatch(
         for windowIDs: [CGWindowID],
         maxCount: Int?,
         maxConcurrentCaptures: Int,
-        allowedOffscreenWindowIDs: Set<CGWindowID>
+        allowedOffscreenWindowIDs: Set<CGWindowID>,
+        retainedOwners: [CGWindowID: pid_t]
     ) async -> [CGWindowID: NSImage] {
         guard !Task.isCancelled else { return [:] }
         // Single preflight syscall instead of currentState() which does three.
@@ -2132,14 +2148,25 @@ final class WindowCatalog: WindowSnapshotProviding, Sendable {
         let maxDim = 320
         let captureTimeoutMs = 300
         let fallbackTimeoutMs = 300
-        let requestedIDs = maxCount.map { Array(windowIDs.prefix($0)) } ?? windowIDs
-        let requestedIDSet = Set(requestedIDs)
+        let candidates = maxCount.map { Array(windowIDs.prefix($0)) } ?? windowIDs
+        let requestedIDSet = Set(candidates)
         let requestedOffscreenWindowIDs = allowedOffscreenWindowIDs.intersection(requestedIDSet)
         let captureScope = WindowFilterState.scope
         let captureStatesBefore = self.previewWindowStates(
             for: requestedIDSet,
             allowedMissingOnScreenWindowIDs: requestedOffscreenWindowIDs
         )
+        // Recheck after the asynchronous content refresh, before either capture
+        // backend runs. The normal stability check verifies the same owner after capture.
+        let requestedIDs = candidates.filter { id in
+            guard let owner = retainedOwners[id] else { return true }
+            guard !SyntheticWindowID.isSynthetic(id), !SyntheticApplicationID.isSynthetic(id),
+                  let state = captureStatesBefore[id], state.ownerPID == owner,
+                  !state.isOnScreen, state.sharingState != 0, state.alpha > 0,
+                  state.bounds.width >= 120, state.bounds.height >= 80 else { return false }
+            if let window = windowsByID[id] { return window.owningApplication?.processID == owner }
+            return true
+        }
         let captureTargets = requestedIDs.compactMap { windowID -> (CGWindowID, SCWindow)? in
             guard let window = windowsByID[windowID] else { return nil }
             return (windowID, window)
