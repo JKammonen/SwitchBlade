@@ -679,7 +679,7 @@ enum CaptureTimeoutTests {
             id: SyntheticApplicationID.make(pid: 101, bundleIdentifier: nil, appName: "TestApp"),
             pid: 101, title: "", canCapturePreview: false
         )
-        fallback.retainedPreviewKey = .init(windowID: 1, ownerPID: 101)
+        fallback.retainedPreviewKey = .init(windowID: 1, ownerPID: 101, sourceSize: CGSize(width: 1200, height: 900))
         catalog.visibleItems = [makeItem(id: 3, pid: 103), makeItem(id: 4, pid: 104)]
         catalog.minimizedItems = [fallback]
         catalog.previewsToReturn = [:]

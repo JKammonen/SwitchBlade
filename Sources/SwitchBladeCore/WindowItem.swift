@@ -58,12 +58,20 @@ struct WindowItem: Identifiable, Equatable {
     struct RetainedPreviewKey: Equatable, Sendable {
         let windowID: CGWindowID
         let ownerPID: pid_t
+        let sourceSize: CGSize
     }
     var retainedPreviewKey: RetainedPreviewKey? = nil
 
     var id: CGWindowID { windowID }
     var windowProcessIdentifier: pid_t { windowOwnerPID ?? pid }
     var isApplicationFallback: Bool { SyntheticApplicationID.isSynthetic(windowID) }
+
+    /// Synthetic application bounds describe neither the source aspect ratio
+    /// nor its size. Keep preview geometry separate from activation geometry.
+    var previewBounds: CGRect {
+        guard isApplicationFallback, let key = retainedPreviewKey else { return bounds }
+        return CGRect(origin: .zero, size: key.sourceSize)
+    }
 
     var previewSource: PreviewSource {
         PreviewSource(target: withFrontmostState(false).actionTarget,

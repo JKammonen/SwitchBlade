@@ -310,7 +310,7 @@ enum WindowSharingPolicyTests {
         let rows = [window(1), window(2), window(3)]
         for id: CGWindowID in [1, 2, 3] {
             let key = index.retainedPreviewKey(for: rows) { $0 == 100 ? id : nil }
-            try expectEqual(key, WindowItem.RetainedPreviewKey(windowID: id, ownerPID: 100))
+            try expectEqual(key, WindowItem.RetainedPreviewKey(windowID: id, ownerPID: 100, sourceSize: bounds.size))
         }
         try expectNil(index.retainedPreviewKey(for: rows) { _ in nil })
         try expectNil(index.retainedPreviewKey(for: rows) { _ in 99 })

@@ -4,6 +4,8 @@ import AppKit
 enum PreviewScalingPolicyTests {
 
     static let all: [(String, @MainActor () async throws -> Void)] = [
+        ("PreviewScalingPolicy/offSpaceGeometryMatchesOriginal", offSpaceGeometryMatchesOriginal),
+        ("PreviewScalingPolicy/retinaCaptureMatchesRenderedSize", retinaCaptureMatchesRenderedSize),
         ("PreviewScalingPolicy/containsPreview_whenWindowSmallerThanTile", containsPreview_whenWindowSmallerThanTile),
         ("PreviewScalingPolicy/containsPreview_whenAspectMismatchWouldCropTooMuch", containsPreview_whenAspectMismatchWouldCropTooMuch),
         ("PreviewScalingPolicy/fillsPreview_whenWindowLargerThanTile", fillsPreview_whenWindowLargerThanTile),
@@ -12,6 +14,36 @@ enum PreviewScalingPolicyTests {
         ("BadgeContrastPolicy/honorsOpacityOverKnownBacking", badgeContrastHonorsOpacityOverKnownBacking),
         ("BadgeContrastPolicy/selectedForegroundMeetsWCAGContrast", badgeContrastMeetsWCAGContrast)
     ]
+
+    @MainActor static func offSpaceGeometryMatchesOriginal() throws {
+        let tile = CGSize(width: 320, height: 320 / SwitcherLayout.tileAspectRatio)
+        let placeholder = CGRect(x: 0, y: 0, width: 640, height: 400)
+        let id = SyntheticApplicationID.make(pid: 100, bundleIdentifier: nil, appName: "Example")
+        var row = makeItem(id: id, canCapturePreview: false, bounds: placeholder)
+        for (width, height, contained) in [(738, 1410, true), (853, 1410, true), (967, 1410, true),
+                                            (1627, 1190, false), (1728, 1124, false), (1724, 1300, false)] {
+            let size = CGSize(width: width, height: height)
+            row.retainedPreviewKey = .init(windowID: 42, ownerPID: 100, sourceSize: size)
+            let shown = row.withPreview(NSImage(size: size)).withFrontmostState(false)
+            try expectEqual(shown.previewBounds.size, size)
+            try expectEqual(PreviewScalingPolicy.shouldContainPreview(
+                windowBounds: shown.previewBounds, tileSize: tile), contained)
+            try expectEqual(shown.actionTarget.bounds, placeholder)
+        }
+    }
+
+    @MainActor static func retinaCaptureMatchesRenderedSize() throws {
+        func pixels(_ width: CGFloat, _ height: CGFloat, _ scale: CGFloat) -> Int {
+            PreviewScalingPolicy.captureLongEdge(
+                windowBounds: CGRect(x: 0, y: 0, width: width, height: height),
+                tileWidth: 320, displayScale: scale)
+        }
+        try expectEqual(pixels(738, 1410, 2), 340)
+        try expectEqual(pixels(1728, 1124, 2), 640)
+        try expectEqual(pixels(1728, 1124, 1), 320)
+        try expectEqual(pixels(2000, 1000, 2), 776)
+        try expectEqual(pixels(0, 0, 2), 320)
+    }
 
     @MainActor static func containsPreview_whenWindowSmallerThanTile() throws {
         let shouldContain = PreviewScalingPolicy.shouldContainPreview(

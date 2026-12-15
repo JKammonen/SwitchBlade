@@ -1135,8 +1135,9 @@ struct WindowSharingStateIndex {
                   live.contains(where: { $0.windowID == focused }) else { return nil }
             id = focused
         }
-        guard hasSafeRetainedOffscreenWindow(windowID: id, ownerPID: owner) else { return nil }
-        return .init(windowID: id, ownerPID: owner)
+        guard hasSafeRetainedOffscreenWindow(windowID: id, ownerPID: owner),
+              let source = retainedWindowsByID[id] else { return nil }
+        return .init(windowID: id, ownerPID: owner, sourceSize: source.bounds.size)
     }
 
     private static func framesAreClose(_ lhs: CGRect, _ rhs: CGRect) -> Bool {
@@ -2145,7 +2146,11 @@ final class WindowCatalog: WindowSnapshotProviding, Sendable {
         // permission, capture permits and before/after stability still apply.
         guard !Task.isCancelled else { return [:] }
         let windowsByID = Dictionary((contentWindows ?? []).map { ($0.windowID, $0) }, uniquingKeysWith: { first, _ in first })
-        let maxDim = 320
+        // Cached frames move between displays and Spaces. Size both capture
+        // backends for the densest attached display, once per batch.
+        let (tileWidth, displayScale) = await MainActor.run {
+            (SwitchBladeSettings.shared.tileMinWidth, NSScreen.screens.map(\.backingScaleFactor).max() ?? 1)
+        }
         let captureTimeoutMs = 300
         let fallbackTimeoutMs = 300
         let candidates = maxCount.map { Array(windowIDs.prefix($0)) } ?? windowIDs
@@ -2156,6 +2161,9 @@ final class WindowCatalog: WindowSnapshotProviding, Sendable {
             for: requestedIDSet,
             allowedMissingOnScreenWindowIDs: requestedOffscreenWindowIDs
         )
+        let captureSizes = captureStatesBefore.mapValues {
+            PreviewScalingPolicy.captureLongEdge(windowBounds: $0.bounds, tileWidth: tileWidth, displayScale: displayScale)
+        }
         // Recheck after the asynchronous content refresh, before either capture
         // backend runs. The normal stability check verifies the same owner after capture.
         let requestedIDs = candidates.filter { id in
@@ -2209,6 +2217,7 @@ final class WindowCatalog: WindowSnapshotProviding, Sendable {
                 guard !Task.isCancelled, nextIndex < captureTargets.count else { return false }
                 let (windowID, window) = captureTargets[nextIndex]
                 nextIndex += 1
+                let maxDim = captureSizes[windowID] ?? 320
                 nonisolated(unsafe) let capturedWindow = window
                 group.addTask {
                     await Self.captureWithRecovery(
@@ -2291,7 +2300,7 @@ final class WindowCatalog: WindowSnapshotProviding, Sendable {
                         fallbackGroup.addTask {
                             let fallback = await self.previewFallback(
                                 windowID: wid,
-                                maxDim: maxDim,
+                                maxDim: captureSizes[wid] ?? 320,
                                 timeoutMs: fallbackTimeoutMs,
                                 permitPool: Self.processFallbackPermitPool
                             )

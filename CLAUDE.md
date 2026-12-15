@@ -200,6 +200,13 @@ See `AGENTS.md` for the full list with rationale. Headlines:
   Closing the last window keeps the agent running. `AppLifecycleTests` and
   the real settings-window construction test cover these contracts; verify
   cold launch, repeated open and manual settings close in the signed app.
+- **Off-Space previews look zoomed or soft in one direction.** Synthetic
+  application bounds are for actions. Use the verified source size in
+  `WindowItem.previewBounds` for the same fit/fill decision as the concrete
+  window. Both capture backends use `PreviewScalingPolicy.captureLongEdge`
+  with tile width and display scale, including the cropped part of a fill.
+  See `PreviewScalingPolicy/offSpaceGeometryMatchesOriginal` and
+  `PreviewScalingPolicy/retinaCaptureMatchesRenderedSize`.
 - **Fullscreen / Space changes leave old tiles or icon-only cards** → keep the
   intended window scope; switching to all Spaces also admits retained offscreen
   WindowServer surfaces and is not a general fix. `activeSpaceDidChange` now

@@ -49,6 +49,25 @@ enum PreviewScalingPolicy {
         return visibleFractionWhenFilled < minimumVisibleFractionForFill
     }
 
+    /// Budget for the rendered image, including the part cropped by fill.
+    /// The capture backends cap this at native resolution. Keep the existing
+    /// 320 px floor for compact tiles and bound allocations for extreme input.
+    static func captureLongEdge(windowBounds: CGRect, tileWidth: CGFloat, displayScale: CGFloat) -> Int {
+        let tile = CGSize(width: tileWidth, height: tileWidth / SwitcherLayout.tileAspectRatio)
+        let width = windowBounds.width, height = windowBounds.height
+        guard width > 0, height > 0, width.isFinite, height.isFinite else { return 320 }
+        let scale: CGFloat
+        if shouldContainPreview(windowBounds: windowBounds, tileSize: tile) {
+            scale = min((tile.width - 2 * containedPreviewInset) / width,
+                        (tile.height - 2 * containedPreviewInset) / height)
+        } else {
+            scale = max(tile.width / width, tile.height / height)
+        }
+        let pixels = max(width, height) * scale * displayScale
+        guard pixels.isFinite else { return 320 }
+        return Int(min(1024, max(320, pixels.rounded(.up))))
+    }
+
     static func placeholderIconSide(tileSize: CGSize, isMinimized: Bool) -> CGFloat {
         min(tileSize.width, tileSize.height) * (isMinimized ? minimizedPlaceholderIconFraction : placeholderIconFraction)
     }
@@ -413,7 +432,7 @@ private struct WindowTile: View {
         // outside, and the image fills the known frame exactly — no collapse.
         GeometryReader { geo in
             let containsPreview = PreviewScalingPolicy.shouldContainPreview(
-                windowBounds: item.bounds,
+                windowBounds: item.previewBounds,
                 tileSize: geo.size
             )
 

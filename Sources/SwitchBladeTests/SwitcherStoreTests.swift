@@ -2107,7 +2107,7 @@ enum SwitcherStoreTests {
         let (store, catalog, _, _) = makeStore()
         defer { store.cancel() }
         var remote = spaceApp(200)
-        remote.retainedPreviewKey = .init(windowID: 22, ownerPID: 201)
+        remote.retainedPreviewKey = .init(windowID: 22, ownerPID: 201, sourceSize: CGSize(width: 1200, height: 900))
         catalog.visibleItems = [makeItem(id: 1, pid: 100, isFrontmostApp: true)]
         catalog.offSpaceCandidates = true
         catalog.openingFallbacks = [remote, spaceApp(300)]
