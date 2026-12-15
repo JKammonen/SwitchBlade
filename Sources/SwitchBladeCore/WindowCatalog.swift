@@ -1113,6 +1113,32 @@ struct WindowSharingStateIndex {
         return true
     }
 
+    /// One application action may represent several real windows. Resolve
+    /// pixels independently of the action and never guess from title or size.
+    func retainedPreviewKey(
+        for windows: [RememberedConcreteWindow],
+        focusedID: (pid_t) -> CGWindowID?
+    ) -> WindowItem.RetainedPreviewKey? {
+        let live = windows.filter { window in
+            retainedWindowsByID[window.windowID]?.ownerPID == window.windowProcessIdentifier
+        }
+        guard let first = live.first else { return nil }
+        let owner = first.windowProcessIdentifier
+        let id: CGWindowID
+        if live.count == 1 {
+            id = first.windowID
+        } else {
+            // Check focus before filtering protected surfaces. Otherwise a
+            // protected focused window could show another document's pixels.
+            guard live.allSatisfy({ $0.windowProcessIdentifier == owner }),
+                  let focused = focusedID(owner),
+                  live.contains(where: { $0.windowID == focused }) else { return nil }
+            id = focused
+        }
+        guard hasSafeRetainedOffscreenWindow(windowID: id, ownerPID: owner) else { return nil }
+        return .init(windowID: id, ownerPID: owner)
+    }
+
     private static func framesAreClose(_ lhs: CGRect, _ rhs: CGRect) -> Bool {
         let tolerance: CGFloat = 2
         return abs(lhs.minX - rhs.minX) <= tolerance
@@ -2574,8 +2600,31 @@ final class WindowCatalog: WindowSnapshotProviding, Sendable {
             representedApplicationPIDs: hosts, axEmptyWindowProcessIdentifiers: empty,
             applicationResolutionsByPID: resolutions, sharingStateIndex: .fromCurrentWindowList(),
             scope: WindowFilterState.scope, frontmostPID: NSWorkspace.shared.frontmostApplication?.processIdentifier,
-            hiddenAppTokens: hidden
+            hiddenAppTokens: hidden, focusDeadline: deadline
         )
+    }
+
+    /// AXWindows can be empty on another Space while AXFocusedWindow
+    /// still identifies the app's selected standard window.
+    private func focusedStandardWindowID(owner: pid_t, deadline: TimeInterval) -> CGWindowID? {
+        func setTimeout(_ element: AXUIElement) -> Bool {
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            guard remaining > 0, !Task.isCancelled else { return false }
+            let timeout = min(Float(remaining), Self.auxiliaryWindowAXTimeoutSeconds)
+            return AXUIElementSetMessagingTimeout(element, timeout) == .success
+        }
+        let app = AXUIElementCreateApplication(owner)
+        var value: CFTypeRef?
+        guard setTimeout(app),
+              AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &value) == .success,
+              let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        let window = value as! AXUIElement
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(window, &pid) == .success, pid == owner,
+              setTimeout(window),
+              axString(kAXSubroleAttribute, on: window) == kAXStandardWindowSubrole,
+              setTimeout(window) else { return nil }
+        return AXWindowIdentity.windowID(of: window)
     }
 
     private func rememberedWindowFallbackItems(
@@ -2585,11 +2634,13 @@ final class WindowCatalog: WindowSnapshotProviding, Sendable {
         sharingStateIndex: WindowSharingStateIndex,
         scope: SBWindowScope,
         frontmostPID: pid_t?,
-        hiddenAppTokens: Set<HiddenAppToken>
+        hiddenAppTokens: Set<HiddenAppToken>,
+        focusDeadline: TimeInterval
     ) -> [WindowItem] {
         let remembered = rememberedWindows
         var rows: [WindowItem] = []
-        var rowIndex: [pid_t: Int] = [:]
+        var candidates: [pid_t: [RememberedConcreteWindow]] = [:]
+        var represented = representedApplicationPIDs
         for window in remembered {
             guard axEmptyWindowProcessIdentifiers.contains(window.windowProcessIdentifier),
                   let resolution = applicationResolutionsByPID[window.windowProcessIdentifier],
@@ -2605,6 +2656,7 @@ final class WindowCatalog: WindowSnapshotProviding, Sendable {
                 guard resolution.appName == window.appName else { continue }
             }
 
+            candidates[window.hostProcessIdentifier, default: []].append(window)
             let hasRetainedOffscreenWindow = sharingStateIndex.hasSafeRetainedOffscreenWindow(
                 windowID: window.windowID,
                 ownerPID: window.windowProcessIdentifier
@@ -2614,26 +2666,25 @@ final class WindowCatalog: WindowSnapshotProviding, Sendable {
                 activationPolicy: hostApplication.activationPolicy,
                 isFinishedLaunching: hostApplication.isFinishedLaunching,
                 isHidden: hostApplication.isHidden,
-                isAlreadyRepresented: representedApplicationPIDs.contains(window.hostProcessIdentifier),
+                isAlreadyRepresented: represented.contains(window.hostProcessIdentifier),
                 axWindowListIsEmpty: true,
                 hasRetainedOffscreenWindow: hasRetainedOffscreenWindow
             ) else {
                 continue
             }
 
-            // One application action cannot identify which of several windows to show.
-            if let index = rowIndex[window.hostProcessIdentifier] {
-                rows[index].retainedPreviewKey = nil
-                continue
-            }
-            var row = applicationFallbackItem(
+            represented.insert(window.hostProcessIdentifier)
+            rows.append(applicationFallbackItem(
                 application: hostApplication,
                 appName: resolution.appName,
                 frontmostPID: frontmostPID
-            )
-            row.retainedPreviewKey = .init(windowID: window.windowID, ownerPID: window.windowProcessIdentifier)
-            rowIndex[window.hostProcessIdentifier] = rows.count
-            rows.append(row)
+            ))
+        }
+        for index in rows.indices {
+            let windows = candidates[rows[index].pid] ?? []
+            rows[index].retainedPreviewKey = sharingStateIndex.retainedPreviewKey(for: windows) {
+                focusedStandardWindowID(owner: $0, deadline: focusDeadline)
+            }
         }
         return rows
     }
@@ -2867,7 +2918,8 @@ final class WindowCatalog: WindowSnapshotProviding, Sendable {
             sharingStateIndex: sharingStateIndex,
             scope: scope,
             frontmostPID: frontmostPID,
-            hiddenAppTokens: hiddenAppTokens
+            hiddenAppTokens: hiddenAppTokens,
+            focusDeadline: min(startedAt + 2.0, ProcessInfo.processInfo.systemUptime + Double(Self.auxiliaryWindowAXTimeoutSeconds))
         )
         let filteredResult = concreteMinimizedResult + applicationFallbacks
         PerformanceDiagnostics.record(

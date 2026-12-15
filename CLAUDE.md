@@ -207,9 +207,11 @@ See `AGENTS.md` for the full list with rationale. Headlines:
   work, and resolves an open switcher again after a 150 ms settling interval.
   Concrete preview images survive for matching window IDs and owner PIDs in
   the fresh snapshot; previous-Space title/app aliases are cleared. An AX-empty
-  application fallback may display the last cached image of exactly one freshly
-  verified shareable offscreen window (ID and owner PID). Ambiguous or missing
-  evidence stays icon-only. Activation remains app-level. Privacy gates
+  application fallback may display the cached image of a freshly verified
+  shareable offscreen window (ID and owner PID). With multiple live remembered
+  windows, require one owner and an exact AXFocusedWindow match to a standard
+  window of that owner. Ambiguous or missing evidence stays icon-only.
+  Activation remains app-level. Privacy gates
   still suppress protected windows. Modifier release during that interval waits
   for a fresh target. Space work
   has a separate task from screen-parameter/wake capture warmups. Diagnostics:

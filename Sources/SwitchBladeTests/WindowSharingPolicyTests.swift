@@ -23,6 +23,7 @@ enum WindowSharingPolicyTests {
         ("WindowSharingStateIndex/duplicateFrameDoesNotGuessID", duplicateFrameDoesNotGuessID),
         ("WindowSharingStateIndex/collectsLayerZeroOwnerProcesses", collectsLayerZeroOwnerProcesses),
         ("WindowSharingStateIndex/retainedOffscreenShareableWindowProvidesFallbackEvidence", retainedOffscreenShareableWindowProvidesFallbackEvidence),
+        ("WindowSharingStateIndex/multiSurfaceRequiresExactFocus", multiSurfaceRequiresExactFocus),
         ("WindowSharingStateIndex/rejectsUnsafeRetainedFallbackEvidence", rejectsUnsafeRetainedFallbackEvidence)
     ]
 
@@ -291,6 +292,33 @@ enum WindowSharingPolicyTests {
             windowID: 21419,
             ownerPID: 27308
         ))
+    }
+
+    @MainActor static func multiSurfaceRequiresExactFocus() async throws {
+        func window(_ id: CGWindowID, _ owner: pid_t = 100) -> RememberedConcreteWindow {
+            RememberedConcreteWindow(windowID: id, hostProcessIdentifier: 100,
+                windowProcessIdentifier: owner, appName: "Example", bundleIdentifier: nil)
+        }
+        let bounds = CGRect(x: 0, y: 0, width: 1200, height: 900)
+        var raw: [[String: Any]] = []
+        for id: CGWindowID in 1...6 {
+            let pid: pid_t = id == 5 ? 200 : 100
+            raw.append(sharingRow(windowID: id, pid: pid, title: "", sharingState: id == 4 ? 0 : 1,
+                                  bounds: bounds, isOnScreen: id == 6, alpha: 1))
+        }
+        let index = WindowSharingStateIndex(rawList: raw)
+        let rows = [window(1), window(2), window(3)]
+        for id: CGWindowID in [1, 2, 3] {
+            let key = index.retainedPreviewKey(for: rows) { $0 == 100 ? id : nil }
+            try expectEqual(key, WindowItem.RetainedPreviewKey(windowID: id, ownerPID: 100))
+        }
+        try expectNil(index.retainedPreviewKey(for: rows) { _ in nil })
+        try expectNil(index.retainedPreviewKey(for: rows) { _ in 99 })
+        try expectNil(index.retainedPreviewKey(for: [window(1), window(4)]) { _ in 4 })
+        try expectNil(index.retainedPreviewKey(for: rows + [window(5, 200)]) { _ in 1 })
+        try expectNil(index.retainedPreviewKey(for: rows + [window(6)]) { _ in 6 })
+        try expectNil(index.retainedPreviewKey(for: [window(5)]) { _ in 5 })
+        try expectEqual(index.retainedPreviewKey(for: [window(2)]) { _ in nil }?.windowID, 2)
     }
 
     @MainActor static func rejectsUnsafeRetainedFallbackEvidence() async throws {
