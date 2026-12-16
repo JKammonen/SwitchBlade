@@ -1,4 +1,4 @@
-import CoreGraphics
+import AppKit
 @testable import SwitchBladeCore
 
 enum WindowSharingPolicyTests {
@@ -23,6 +23,7 @@ enum WindowSharingPolicyTests {
         ("WindowSharingStateIndex/duplicateFrameDoesNotGuessID", duplicateFrameDoesNotGuessID),
         ("WindowSharingStateIndex/collectsLayerZeroOwnerProcesses", collectsLayerZeroOwnerProcesses),
         ("WindowSharingStateIndex/retainedOffscreenShareableWindowProvidesFallbackEvidence", retainedOffscreenShareableWindowProvidesFallbackEvidence),
+        ("WindowSharingStateIndex/offSpaceSiblingKeepsWindowIdentity", offSpaceSiblingKeepsWindowIdentity),
         ("WindowSharingStateIndex/multiSurfaceRequiresExactFocus", multiSurfaceRequiresExactFocus),
         ("WindowSharingStateIndex/rejectsUnsafeRetainedFallbackEvidence", rejectsUnsafeRetainedFallbackEvidence)
     ]
@@ -292,6 +293,43 @@ enum WindowSharingPolicyTests {
             windowID: 21419,
             ownerPID: 27308
         ))
+    }
+
+    @MainActor static func offSpaceSiblingKeepsWindowIdentity() async throws {
+        let bounds = CGRect(x: 0, y: 0, width: 1724, height: 1300)
+        func remembered(_ id: CGWindowID) -> RememberedConcreteWindow {
+            .init(windowID: id, hostProcessIdentifier: 100, windowProcessIdentifier: 100,
+                  appName: "Example", bundleIdentifier: nil)
+        }
+        let visible = makeItem(id: 10, pid: 100, appName: "Example")
+        var raw: [[String: Any]] = []
+        for id: CGWindowID in 10...16 {
+            raw.append(sharingRow(windowID: id, pid: id == 14 ? 200 : 100, title: "Same",
+                sharingState: id == 13 ? 0 : 1, bounds: bounds, isOnScreen: id == 10, alpha: 1))
+        }
+        let index = WindowSharingStateIndex(rawList: raw)
+        let history = [10, 11, 12, 13, 14, 15, 11].map { remembered(CGWindowID($0)) }
+        let rows = index.offSpaceSiblings(visible: [visible], remembered: history) { $0 != 12 }
+        try expectEqual(rows.map(\.id), [11, 15])
+        try expect(index.offSpaceSiblings(visible: [], remembered: history) { _ in true }.isEmpty)
+        try expect(index.offSpaceSiblings(visible: [visible], remembered: history) { _ in false }.isEmpty)
+        guard let remote = rows.first else { return }
+        try expect(remote.isOffSpaceSibling && !remote.isApplicationFallback && !remote.isFrontmostApp)
+        try expect(remote.actionTarget.isOffSpaceSibling)
+        try expectEqual(remote.actionTarget.windowID, 11)
+        var target = remote.actionTarget
+        target.applicationRowCount = 1
+        try expect(!WindowActivator.allowsApplicationLevelFallback(for: target))
+        try expectNil(WindowCatalog.focusedWindowMatch(in: [visible, remote], pid: 100,
+            focusedTitle: "Same", focusedFrame: bounds))
+        try expect(WindowSpaces.isRemote([5], inactive: [5]))
+        try expect(!WindowSpaces.isRemote([1, 5], inactive: [5]))
+        try expect(!WindowSpaces.isRemote([], inactive: [5]))
+        let cache = PreviewCacheStore()
+        let frame = NSImage(size: CGSize(width: 10, height: 10))
+        cache.record([11: frame], liveItems: [visible], retainedOwners: [11: 100])
+        try expect(cache.hydrated(remote, liveItems: rows).preview === frame)
+        try expectNil(cache.hydrated(rows[1], liveItems: rows).preview)
     }
 
     @MainActor static func multiSurfaceRequiresExactFocus() async throws {

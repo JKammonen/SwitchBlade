@@ -88,8 +88,8 @@ final class PreviewCacheStore {
     /// for ~100 ms. Window IDs are stable for the lifetime of the window in
     /// macOS, so there's no risk of showing the wrong window's image.
     func hydrated(_ item: WindowItem, liveItems: [WindowItem]) -> WindowItem {
-        if item.isApplicationFallback {
-            // Only the fresh AX-empty scan can supply a verified off-Space source.
+        if item.isApplicationFallback || item.isOffSpaceSibling {
+            // Both kinds of off-Space rows require a freshly verified exact source.
             // Never infer a window from the application, title or embedded image.
             guard !item.isTitleRedacted, let key = item.retainedPreviewKey,
                   transparentWindowIDs[key.windowID] != true,

@@ -78,6 +78,7 @@ enum SwitcherStoreTests {
         ("Store/previewCapture_limitsDeferredBatch", previewCapture_limitsDeferredBatch),
         ("Store/previewCapture_slowPriorityDoesNotDelayOtherWindows", previewCaptureSlowPriorityDoesNotDelayOtherWindows),
         ("Store/previewCapture_skipsCachedDeferredItems", previewCapture_skipsCachedDeferredItems),
+        ("Store/offSpaceSiblingStaysSelectable", offSpaceSiblingStaysSelectable),
         ("Store/launchWarmsVerifiedOffSpacePreview", launchWarmsVerifiedOffSpacePreview),
         ("Store/warmPreviewCache_populatesFirstOpen", warmPreviewCache_populatesFirstOpen),
         ("Store/warmPreviewCache_primesHiddenDisplayItems", warmPreviewCache_primesHiddenDisplayItems),
@@ -2097,6 +2098,32 @@ enum SwitcherStoreTests {
             [CGWindowID(2), CGWindowID(1)], (3...10).map(CGWindowID.init)
         ]))
         try expectEqual(catalog.captureWindowIDCalls[3], [CGWindowID(13), CGWindowID(14)])
+    }
+
+    @MainActor static func offSpaceSiblingStaysSelectable() async throws {
+        let settings = SwitchBladeSettings.shared
+        let oldMode = settings.previewMode
+        settings.previewMode = .livePreviews
+        defer { settings.previewMode = oldMode }
+        let (store, catalog, activator, _) = makeStore()
+        defer { store.cancel() }
+        let meeting = makeItem(id: 20, pid: 100, isFrontmostApp: true)
+        var remote = makeItem(id: 11, pid: 100, canCapturePreview: false)
+        remote.retainedPreviewKey = .init(windowID: 11, ownerPID: 100, sourceSize: remote.bounds.size)
+        catalog.visibleItems = [meeting, remote]
+        let image = NSImage(size: NSSize(width: 10, height: 10))
+        catalog.previewsToReturn = [11: image]
+        await store.warmPreviewCache(context: "launch", limit: nil)
+        await openSwitcher(store)
+        try expectEqual(Set(store.items.map(\.id)), [11, 20])
+        try expect(store.items.first(where: { $0.id == 11 })?.preview === image)
+        store.choose(remote)
+        for _ in 0..<100 where activator.activatedItems.isEmpty {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        try expectEqual(activator.activatedItems.map(\.windowID), [11])
+        try expect(activator.reopenedApplicationPIDs.isEmpty)
+        try expect(activator.activatedItems.first?.isOffSpaceSibling == true)
     }
 
     @MainActor static func launchWarmsVerifiedOffSpacePreview() async throws {

@@ -200,6 +200,17 @@ See `AGENTS.md` for the full list with rationale. Headlines:
   Closing the last window keeps the agent running. `AppLifecycleTests` and
   the real settings-window construction test cover these contracts; verify
   cold launch, repeated open and manual settings close in the signed app.
+- **One app has windows on two desktops.** After resolving local focus,
+  `WindowSharingStateIndex.offSpaceSiblings` adds previously observed concrete
+  IDs for a visible sibling's host and owner. Require fresh shareable offscreen
+  evidence and membership exclusively on inactive regular desktops. The
+  read-only undocumented CGS symbols in `WindowSpaces` are optional. Missing
+  membership, active desktops and unassigned surfaces fail closed. These rows
+  bypass cached opening and use exact previews only. For activation only,
+  `AXWindowIdentity` can supply a previously observed AX handle omitted by
+  AXWindows after rechecking owner and ID. Handles live only in the current
+  process. Without an exact target, never activate the app generically.
+  Tests include `offSpaceSiblingKeepsWindowIdentity` and `offSpaceSiblingStaysSelectable`.
 - **Off-Space previews look zoomed or soft in one direction.** Synthetic
   application bounds are for actions. Use the verified source size in
   `WindowItem.previewBounds` for the same fit/fill decision as the concrete

@@ -649,7 +649,8 @@ final class SwitcherStore: ObservableObject {
         if limit == nil { launchPreviewsPending = true }
         let initialWindowIDs = launchPreviewsPending ? windowIDs : Array(windowIDs.prefix(limit ?? windowIDs.count))
         await warmVisiblePreviews(initialWindowIDs, cacheItems: cacheItems, generation: generation, context: context)
-        guard launchPreviewsPending, !Task.isCancelled, settingsGeneration == generation,
+        guard launchPreviewsPending || stabilizedItems.contains(where: \.isOffSpaceSibling),
+              !Task.isCancelled, settingsGeneration == generation,
               !isVisible, !isSwitching else { return }
         await warmRetainedPreviews(visible: stabilizedItems, generation: generation)
         guard !Task.isCancelled, settingsGeneration == generation, !isVisible, !isSwitching else { return }
@@ -694,18 +695,21 @@ final class SwitcherStore: ObservableObject {
     /// without adding synthetic rows to the visible snapshot or changing MRU.
     private func warmRetainedPreviews(visible: [WindowItem], generation: Int) async {
         let hosts = Set(visible.map(\.pid))
-        guard catalog.hasOffSpaceCandidates(excluding: hosts) else { return }
+        let siblings = visible.filter(\.isOffSpaceSibling)
+        let includeFallbacks = launchPreviewsPending && catalog.hasOffSpaceCandidates(excluding: hosts)
+        guard !siblings.isEmpty || includeFallbacks else { return }
         // A cold AX lookup can exhaust the opening deadline. Retry once off
         // the interaction path, also covering deferred first-white frames.
         for attempt in 1...2 {
-            let rows = await catalog.verifiedOpeningFallbacks(excluding: hosts)
+            let rows = includeFallbacks ? await catalog.verifiedOpeningFallbacks(excluding: hosts) : []
             guard !Task.isCancelled, settingsGeneration == generation, !isVisible, !isSwitching else { return }
             var owners: [CGWindowID: pid_t] = [:]
-            for row in rows where row.isApplicationFallback && !row.isTitleRedacted {
+            for row in rows + siblings where !row.isTitleRedacted {
                 guard let key = row.retainedPreviewKey,
                       previewCache.hydrated(row, liveItems: rows).preview == nil else { continue }
                 owners[key.windowID] = key.ownerPID
             }
+            if owners.isEmpty && !includeFallbacks { return }
             if !owners.isEmpty {
                 let previews = await catalog.captureRetainedPreviews(owners: owners)
                 let classifications = await PreviewCacheStore.classifyCapturedFrames(previews)
@@ -713,11 +717,12 @@ final class SwitcherStore: ObservableObject {
                 recordRejectedBlankFrames(classifications)
                 let accepted = previewCache.record(previews, liveItems: visible,
                     classifications: classifications, retainedOwners: owners)
-                PerformanceDiagnostics.record("launch_retained_previews", fields: [
+                PerformanceDiagnostics.record(launchPreviewsPending ? "launch_retained_previews" : "sibling_previews", fields: [
                     "requested": .int(owners.count), "accepted": .int(accepted.count), "attempt": .int(attempt)
                 ])
                 let resolvedHosts = hosts.union(rows.map(\.pid))
-                if accepted.count == owners.count, !catalog.hasOffSpaceCandidates(excluding: resolvedHosts) { return }
+                if accepted.count == owners.count,
+                   !includeFallbacks || !catalog.hasOffSpaceCandidates(excluding: resolvedHosts) { return }
             }
             guard attempt == 1, !Task.isCancelled else { return }
             do { try await Task.sleep(nanoseconds: 80_000_000) } catch { return }
@@ -808,7 +813,7 @@ final class SwitcherStore: ObservableObject {
         ])
 
         if !cachedOpenItems.isEmpty {
-            if focusMembershipInvalidatedAt != nil ||
+            if focusMembershipInvalidatedAt != nil || cachedOpenItems.contains(where: \.isOffSpaceSibling) ||
                 catalog.hasOffSpaceCandidates(excluding: Set(cachedOpenItems.map(\.pid))) {
                 openFromFreshSnapshotOffMain()
                 return

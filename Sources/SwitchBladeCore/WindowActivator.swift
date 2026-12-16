@@ -287,7 +287,7 @@ final class WindowActivator: WindowActivating, @unchecked Sendable {
     /// unidentified target only when no unselected sibling can be exposed (a
     /// single listed row) or when no window identity can exist at all.
     static func allowsApplicationLevelFallback(for item: WindowActionTarget) -> Bool {
-        item.accessibilityUnavailable || item.applicationRowCount == 1
+        !item.isOffSpaceSibling && (item.accessibilityUnavailable || item.applicationRowCount == 1)
     }
 
     /// Classifies uniqueness over the whole candidate list. Closest-frame and
@@ -1122,7 +1122,7 @@ final class WindowActivator: WindowActivating, @unchecked Sendable {
         let windowsStart = Date()
         let listRead = windows(for: appElement)
         let windowsMs = Date().timeIntervalSince(windowsStart) * 1000
-        guard let windows = listRead.windows else {
+        guard var windows = listRead.windows else {
             recordLookup(WindowLookupDiagnostics(
                 action: action, windowListError: listRead.error.rawValue,
                 windowListOutcome: WindowLookupDiagnostics.windowListOutcome(
@@ -1135,6 +1135,12 @@ final class WindowActivator: WindowActivating, @unchecked Sendable {
             return nil
         }
 
+        // An inactive desktop can disappear from AXWindows while its exact
+        // AX element remains valid. Never use a retained handle for close/snap.
+        if action == "activate", let retained = AXWindowIdentity.retainedSibling(for: item),
+           !windows.contains(where: { CFEqual($0, retained) }) {
+            windows.insert(retained, at: 0)
+        }
         let candidatesStart = Date()
         let candidateDeadline = ProcessInfo.processInfo.systemUptime
             + Self.maximumAXCandidateScanSeconds

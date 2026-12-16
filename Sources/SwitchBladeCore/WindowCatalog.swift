@@ -985,6 +985,7 @@ struct WindowSharingStateIndex {
     }
 
     private struct RetainedWindowEvidence {
+        let title: String
         let ownerPID: pid_t
         let sharingState: Int
         let bounds: CGRect
@@ -1046,6 +1047,7 @@ struct WindowSharingStateIndex {
                 )
                 if let alpha = entry[kCGWindowAlpha as String] as? Double {
                     retainedWindowsByID[windowID] = RetainedWindowEvidence(
+                        title: sharingState == 0 ? "" : entry[kCGWindowName as String] as? String ?? "",
                         ownerPID: ownerPID,
                         sharingState: sharingState,
                         bounds: bounds,
@@ -1111,6 +1113,33 @@ struct WindowSharingStateIndex {
             return false
         }
         return true
+    }
+
+    /// A visible sibling already represents the app, but cannot activate a
+    /// different document. Keep distinct concrete IDs, never helper surfaces
+    /// inferred from geometry or an empty AX list.
+    func offSpaceSiblings(visible: [WindowItem], remembered: [RememberedConcreteWindow],
+                          isOnOtherDesktop: (CGWindowID) -> Bool) -> [WindowItem] {
+        let hosts = Dictionary(grouping: visible, by: \.pid)
+        var seen = Set(visible.map(\.id))
+        return remembered.compactMap { window in
+            let id = window.windowID, owner = window.windowProcessIdentifier
+            guard !seen.contains(id),
+                  let sibling = hosts[window.hostProcessIdentifier]?.first(where: {
+                      $0.windowProcessIdentifier == owner && !$0.isApplicationFallback && !$0.isMinimized &&
+                      $0.bundleIdentifier == window.bundleIdentifier &&
+                      (window.bundleIdentifier != nil || $0.appName == window.appName)
+                  }),
+                  hasSafeRetainedOffscreenWindow(windowID: id, ownerPID: owner),
+                  let source = retainedWindowsByID[id], isOnOtherDesktop(id) else { return nil }
+            seen.insert(id)
+            return WindowItem(windowID: id, pid: sibling.pid, appName: sibling.appName,
+                title: source.title, bounds: source.bounds, isFrontmostApp: false,
+                isMinimized: false, canCapturePreview: false, isTitleRedacted: false,
+                preview: nil, icon: sibling.icon, bundleIdentifier: sibling.bundleIdentifier,
+                windowOwnerPID: sibling.windowOwnerPID,
+                retainedPreviewKey: .init(windowID: id, ownerPID: owner, sourceSize: source.bounds.size))
+        }
     }
 
     /// One application action may represent several real windows. Resolve
@@ -1447,6 +1476,7 @@ final class WindowCatalog: WindowSnapshotProviding, Sendable {
         let primaryRawList = rawPrimaryList.filter {
             windowOwnerPID == nil || ($0[kCGWindowOwnerPID as String] as? Int32) == windowOwnerPID
         }
+        var siblingSources: (WindowSharingStateIndex, [RememberedConcreteWindow], Set<pid_t>)?
         var rawList = primaryRawList
         if windowScope == .currentSpace,
            let allWindows = CGWindowListCopyWindowInfo(
@@ -1461,11 +1491,13 @@ final class WindowCatalog: WindowSnapshotProviding, Sendable {
                         guard let id = $0[kCGWindowNumber as String] as? UInt32 else { return false }
                         return ids.contains(id)
                     })
-                    offscreenHosts.value = Set(known.compactMap { window in
+                    let hosts = Set(known.compactMap { window in
                         index.hasSafeRetainedOffscreenWindow(
                             windowID: window.windowID, ownerPID: window.windowProcessIdentifier
                         ) ? window.hostProcessIdentifier : nil
                     })
+                    offscreenHosts.value = hosts
+                    siblingSources = (index, known, hosts)
                 } else {
                     offscreenHosts.value = []
                 }
@@ -1687,7 +1719,18 @@ final class WindowCatalog: WindowSnapshotProviding, Sendable {
             visibleAndApplicationFallbacks, frontmostPID: windowOwnerPID == nil ? frontmostPID : nil,
             focusedWindow: &focusedWindow
         )
-        return SnapshotResult(visible: normalized, minimized: minimized, focusedWindow: focusedWindow)
+        // Add siblings only after resolving current-Space focus. They never
+        // participate in auxiliary-window filtering or frontmost inference.
+        var result = normalized
+        if let (index, known, hosts) = siblingSources,
+           filteredVisibleItems.contains(where: { hosts.contains($0.pid) }),
+           AXIsProcessTrusted(), let spaces = WindowSpaces() {
+            let siblings = index.offSpaceSiblings(visible: filteredVisibleItems, remembered: known,
+                isOnOtherDesktop: spaces.containsOnlyInactiveDesktops)
+            let excluded = Set(minimized.map(\.id))
+            result += siblings.filter { !excluded.contains($0.id) }
+        }
+        return SnapshotResult(visible: result, minimized: minimized, focusedWindow: focusedWindow)
     }
 
     private func filterAuxiliaryWindowSurfaces(
@@ -1822,6 +1865,7 @@ final class WindowCatalog: WindowSnapshotProviding, Sendable {
             guard budget.beginWindow(now: ProcessInfo.processInfo.systemUptime) else { return nil }
             _ = AXUIElementSetMessagingTimeout(window, Self.auxiliaryWindowAXTimeoutSeconds)
             guard let candidate = topLevelAXWindowCandidate(window) else { return nil }
+            AXWindowIdentity.remember(window)
             candidates.append(candidate)
         }
         return candidates
@@ -1947,7 +1991,7 @@ final class WindowCatalog: WindowSnapshotProviding, Sendable {
         focusedFrame: CGRect?
     ) -> WindowItem? {
         let siblings = items.filter {
-            $0.windowProcessIdentifier == pid && !$0.isMinimized
+            $0.windowProcessIdentifier == pid && !$0.isMinimized && !$0.isOffSpaceSibling
         }
         guard !siblings.isEmpty else { return nil }
 
@@ -2017,6 +2061,7 @@ final class WindowCatalog: WindowSnapshotProviding, Sendable {
               axString(kAXSubroleAttribute, on: window) != kAXSystemDialogSubrole else { return nil }
         ownerError = AXUIElementGetPid(window, &windowPID)
         guard ownerError == .success else { outcome = "owner-unresolved"; return nil }
+        AXWindowIdentity.remember(window)
         let title = axString(kAXTitleAttribute, on: window)
         let frame = axFrame(on: window)
         titleAvailable = title != nil
@@ -2096,6 +2141,7 @@ final class WindowCatalog: WindowSnapshotProviding, Sendable {
         }
         let window = rawValue as! AXUIElement
         _ = AXUIElementSetMessagingTimeout(window, axTimeoutSeconds)
+        AXWindowIdentity.remember(window)
         return (axString(kAXTitleAttribute, on: window), axFrame(on: window))
     }
 
@@ -2830,7 +2876,10 @@ final class WindowCatalog: WindowSnapshotProviding, Sendable {
                     unresolvedWindowProcessIDs.insert(scanCandidate.windowProcessIdentifier)
                     return nil
                 }
-                guard isMinimized else { return nil }
+                guard isMinimized else {
+                    if scope == .currentSpace { AXWindowIdentity.remember(window) }
+                    return nil
+                }
 
                 let appName = applicationResolution.appName
                 let axTitle = axString(kAXTitleAttribute, on: window)

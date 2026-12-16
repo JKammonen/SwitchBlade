@@ -17,6 +17,23 @@ enum AXWindowIdentity {
         return unsafeBitCast(symbol, to: ReadWindowID.self)
     }()
 
+    // AXWindows can omit an entire inactive desktop. Keep a bounded set
+    // of handles observed while visible and re-read their identity on use.
+    private static let observed = LockedValue(LRUDictionary<CGWindowID, AXUIElement>(capacity: 128))
+
+    static func remember(_ element: AXUIElement) {
+        guard let id = windowID(of: element) else { return }
+        observed.withValue { $0[id] = element }
+    }
+
+    static func retainedSibling(for target: WindowActionTarget) -> AXUIElement? {
+        guard target.isOffSpaceSibling, let window = observed.withValue({ $0[target.id] }) else { return nil }
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(window, &pid) == .success, pid == target.windowProcessIdentifier,
+              windowID(of: window) == target.id else { return nil }
+        return window
+    }
+
     /// Whether the system still exports the identity symbol.
     static var isAvailable: Bool { readWindowID != nil }
 

@@ -21,6 +21,7 @@ struct WindowActionTarget: Identifiable, Equatable, Sendable {
     /// Accessibility was not granted when the action started, so no window
     /// identity can be read and only app-level activation is possible.
     var accessibilityUnavailable = false
+    var isOffSpaceSibling = false
 
     var id: CGWindowID { windowID }
     var windowProcessIdentifier: pid_t { windowOwnerPID ?? pid }
@@ -73,6 +74,11 @@ struct WindowItem: Identifiable, Equatable {
         return CGRect(origin: .zero, size: key.sourceSize)
     }
 
+    var isOffSpaceSibling: Bool {
+        guard !isApplicationFallback, !isMinimized, let key = retainedPreviewKey else { return false }
+        return key.windowID == windowID && key.ownerPID == windowProcessIdentifier
+    }
+
     var previewSource: PreviewSource {
         PreviewSource(target: withFrontmostState(false).actionTarget,
                       canCapture: canCapturePreview, isTitleRedacted: isTitleRedacted)
@@ -110,7 +116,8 @@ struct WindowItem: Identifiable, Equatable {
             isFrontmostApp: isFrontmostApp,
             isMinimized: isMinimized,
             bundleIdentifier: bundleIdentifier,
-            windowOwnerPID: windowOwnerPID
+            windowOwnerPID: windowOwnerPID,
+            isOffSpaceSibling: isOffSpaceSibling
         )
     }
 
