@@ -15,7 +15,15 @@ final class ClickOutsideMonitor {
     /// time a local click arrives so it stays correct across panel resizes.
     typealias CardFrameProvider = () -> CGRect
 
-    var onClickOutside: (() -> Void)?
+    enum ClickOrigin {
+        /// Another app's window, the desktop, the Dock or a menu bar item. The
+        /// click itself picks the next active app.
+        case elsewhere
+        /// SwitchBlade's own window, normally the panel's transparent margin.
+        case ownWindow
+    }
+
+    var onClickOutside: ((ClickOrigin) -> Void)?
 
     private weak var panel: NSPanel?
     private let cardFrameProvider: CardFrameProvider
@@ -35,7 +43,7 @@ final class ClickOutsideMonitor {
         globalMonitor = NSEvent.addGlobalMonitorForEvents(
             matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
         ) { [weak self] _ in
-            self?.onClickOutside?()
+            self?.onClickOutside?(.elsewhere)
         }
 
         localMonitor = NSEvent.addLocalMonitorForEvents(
@@ -43,7 +51,7 @@ final class ClickOutsideMonitor {
         ) { [weak self] event in
             guard let self else { return event }
             if self.isClickInsideCard(event) { return event }
-            self.onClickOutside?()
+            self.onClickOutside?(.ownWindow)
             return nil
         }
     }

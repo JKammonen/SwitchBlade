@@ -185,6 +185,26 @@ See `AGENTS.md` for the full list with rationale. Headlines:
   `docs/deferred-switch-input.md` for the 400 ms outcome/modifier rules,
   cancellation boundaries and targeted regressions.
 
+- **The keyboard does nothing after a switch or Esc** → SwitchBlade is still the
+  active app without a window. Showing the panel activates it, so whoever closes
+  the panel must settle activation. A switch leaves it to the target:
+  `KeyWindowVerifier` (the 150 ms key-window retry) is blocked by
+  `panelMayTakeFocus` while an action runs, and an action that leaves the panel
+  open asks for focus through `onPanelNeedsFocus`. Every other dismissal goes
+  through `dismiss()`, which activates the source app via `onReturnFocus`, or the
+  next app with a window on this desktop when the source quit or was hidden
+  (`departedApps`). A panel opened from a SwitchBlade window leaves focus there. Use
+  bare `hide()` only when something else takes activation (switch, settings,
+  click elsewhere). Live 2026-12-22: 3 of 48 switches lost the keyboard for
+  1.2-2.8 s to the unguarded retry. Diagnostics: `panel_key_retry`, `focus_return`,
+  and `target_app_frontmost=false` with `frontmost_pid` = SwitchBlade in
+  `activation_outcome_probe`. Tests: `DismissalFocus/*`.
+- **Keys are lost while Cmd+Q waits for an app** → quit and hide only send a
+  request and poll its effect for up to 2 s, so `startAppRequest` runs them
+  outside the window-action lane. Modifier release (`handleModifierRelease`) on
+  the row being quit closes the panel at once; Enter or a click still switches.
+  Close stays in the lane: Tab moves at once and a release is replayed when it
+  ends. Tests: `InputDuringAction/*`.
 - **SwitchBlade unexpectedly quits after Cmd+Q** → the agent's status/application
   Quit menu items intentionally have no keyboard equivalent; explicit menu Quit
   remains available. The visible switcher still uses Cmd+Q for its selected app.
@@ -576,7 +596,13 @@ See `AGENTS.md` for the full list with rationale. Headlines:
   New opens/settings supersede old reconciliation; previews remain cached and
   current-Space/privacy filters still apply. Until the user moves the
   selection, reconciliation keeps the default *position* (slot 2, the previous
-  window); afterwards it keeps the chosen window by ID. Live cause 2026-11-04:
+  window); afterwards it keeps the chosen window by ID. The step is applied
+  by `openingIndex`: when row 0 is not the front app's (last window closed,
+  Finder desktop, excluded app, only an old minimized window left), row 0 already is the previous window and takes
+  the first step. These scans run while SwitchBlade is active and flag no row as
+  frontmost, so `flaggingSourceApp` restores the flag from app history; without
+  any flagged row `MRUTracker` leads by usage history, never by an always-on-top
+  window's z-order. Tests: `OpeningSelection/*`. Live cause 2026-11-04:
   a relaunched Outlook window appeared first and the retained stale default
   slid to slot 3. A cache with no row (or several rows) for the frontmost app
   is not used at all: its slot 2 is not the previous window, so even a quick

@@ -173,8 +173,14 @@ enum CachedSwitchOrderingTests {
             let refreshedTarget = changesTitle ? makeItem(id: 2, pid: 200, title: "Updated") : target
             catalog.visibleItems = [front.withFrontmostState(false), refreshedTarget, other]
             catalog.visibleSnapshotDelayNanoseconds = 40_000_000
+            let healed = LockedValue(false)
+            let previousObserver = PerformanceDiagnostics.testObserver.value
+            PerformanceDiagnostics.testObserver.value = staleRefreshObserver(healed, previousObserver)
+            defer { PerformanceDiagnostics.testObserver.value = previousObserver }
             store.requestCycle(forward: true)
-            try await waitUntil { priorityStarted.value && store.items.first(where: { $0.id == 1 })?.isFrontmostApp == false }
+            try await waitUntil { priorityStarted.value && healed.value }
+            try expectEqual(store.items.first?.isFrontmostApp, true,
+                            "a scan taken while the panel is active keeps the source window flagged")
             try expectEqual(store.items.first(where: { $0.id == 2 })?.title, refreshedTarget.title)
             release.finish()
             try await waitUntil { store.items.allSatisfy { $0.preview === preview } }

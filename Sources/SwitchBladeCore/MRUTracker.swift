@@ -69,7 +69,7 @@ final class MRUTracker {
         // isFrontmostApp comes from NSWorkspace at snapshot time and is more
         // accurate than snapshot.first (CGWindowList z-order lags briefly after
         // an activation).
-        let currentFrontmost = snapshot.first(where: { $0.isFrontmostApp }) ?? snapshot[0]
+        let currentFrontmost = snapshot.first(where: { $0.isFrontmostApp }) ?? mostRecentItem(in: snapshot)
 
         let itemsByID = Dictionary(snapshot.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
 
@@ -183,6 +183,23 @@ final class MRUTracker {
             )
         }
         return ordered
+    }
+
+    /// Leading row when the front app has no window in the snapshot. Usage
+    /// history decides before z-order: the topmost surface can be an
+    /// always-on-top window that was last used long ago.
+    private func mostRecentItem(in snapshot: [WindowItem]) -> WindowItem {
+        let rankedIDs = Set(recentRanks.compactMap(\.windowID))
+        for rank in recentRanks {
+            if let id = rank.windowID, let item = snapshot.first(where: { $0.id == id }) { return item }
+            let appRows = snapshot.filter { appIdentity(for: $0) == rank.appIdentity }
+            if isIdentityOnly(rank) {
+                if let topmost = appRows.first { return topmost }
+            } else if appRows.count == 1, !rankedIDs.contains(appRows[0].id) {
+                return appRows[0] // recreated under a new window ID
+            }
+        }
+        return snapshot[0]
     }
 
     /// Records the user's choice from `liveItems` and writes the bundle list

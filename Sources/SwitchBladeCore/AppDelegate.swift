@@ -101,8 +101,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let panelController = SwitcherPanelController(store: store)
         // Click anywhere outside the rounded card area dismisses the switcher.
-        panelController.onClickOutside = { [weak store] in
-            store?.cancel()
+        panelController.onClickOutside = { [weak store] origin in
+            store?.cancel(returningFocus: origin == .ownWindow)
         }
         store.refreshPermissionState()
         store.onShow = { [weak panelController, weak store] in
@@ -110,6 +110,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         store.onHide = { [weak panelController] in
             panelController?.hide()
+        }
+        store.onPanelNeedsFocus = { [weak panelController] in
+            panelController?.takeFocus()
+        }
+        store.onReturnFocus = { [weak panelController] pid in
+            panelController?.returnFocus(to: pid) ?? false
         }
         store.onPreparePanel = { [weak panelController] itemCount in
             panelController?.prepare(itemCount: itemCount)
@@ -145,7 +151,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         hotkeyMonitor.onCommandReleased = { [weak self] in
             MainActor.assumeIsolated {
-                self?.store.commitSelection()
+                self?.store.handleModifierRelease()
             }
         }
         hotkeyMonitor.onModifierDoubleTap = { [weak self] in

@@ -11,6 +11,10 @@ the current `SwitcherStore`, not SwitchingCoreV2 integration.
   to uptime nanoseconds before measuring queue delay or starting the deadline.
 - Accept input while either `windowActionTask` exists or the native lane is busy,
   including a cancelled task whose detached work has not returned yet.
+- Quit and hide never hold the lane (they only poll an app request), and a
+  visible panel accepts Tab during a close. Neither defers navigation. A modifier
+  release during a close is replayed when the close ends, unless the modifier is
+  held again.
 - Track modifier release while pending. At resume, live flags for the configured
   modifier win over the recorded edge. Reconcile monitor release tracking and
   reject a delayed old up event while the live modifier is re-pressed.

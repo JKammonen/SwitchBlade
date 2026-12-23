@@ -56,15 +56,21 @@ final class SwitcherPanelController {
         let cacheHit: Bool
     }
 
+    /// The panel was opened while the user was in a SwitchBlade window.
+    private var openedFromOwnWindow = false
     private var cachedLayout: CachedPanelLayout?
 
     /// Set by the owner (AppDelegate) so the store can cancel without this class
     /// needing a direct store reference.
-    var onClickOutside: (() -> Void)? {
+    var onClickOutside: ((ClickOutsideMonitor.ClickOrigin) -> Void)? {
         didSet { clickMonitor.onClickOutside = onClickOutside }
     }
     private let clickMonitor: ClickOutsideMonitor
-    private var keyWindowVerificationTask: Task<Void, Never>?
+    private lazy var keyWindowVerifier = KeyWindowVerifier(
+        needsKey: { [weak self] in self.map { $0.panel.isVisible && !$0.panel.isKeyWindow } ?? false },
+        mayTakeFocus: { [weak self] in self?.store?.panelMayTakeFocus ?? false },
+        makeKey: { [weak self] in self?.makePanelKey() }
+    )
 
 #if DEBUG
     /// Test-only view into the constructed panel so the AppKit wiring (masked
@@ -147,6 +153,9 @@ final class SwitcherPanelController {
 
     func show(itemCount: Int) {
         let start = Date()
+        if !panel.isVisible {
+            openedFromOwnWindow = NSApp.isActive && NSApp.keyWindow?.styleMask.contains(.titled) == true
+        }
         let sizing = sizeAndCenter(itemCount: itemCount)
         // Ensure SwiftUI has laid out the current store state before the
         // transparent panel becomes visible.
@@ -161,12 +170,11 @@ final class SwitcherPanelController {
         hostingView.layer?.opacity = 1
         cardMaskLayer.opacity = 1
         CATransaction.commit()
-        NSApp.activate(ignoringOtherApps: true)
-        panel.makeKeyAndOrderFront(nil)
+        makePanelKey()
         clickMonitor.start()
         let orderEnd = Date()
 
-        scheduleKeyWindowVerification()
+        keyWindowVerifier.schedule()
 
         let ms = Date().timeIntervalSince(start) * 1000
         let layoutMs = layoutEnd.timeIntervalSince(layoutStart) * 1000
@@ -212,44 +220,35 @@ final class SwitcherPanelController {
         hostingView.layoutSubtreeIfNeeded()
     }
 
-    /// macOS sometimes returns from `NSApp.activate` + `makeKeyAndOrderFront`
-    /// without actually granting key-window status to an accessory app — most
-    /// often after a long idle pause when the previously-frontmost app refuses
-    /// to yield. The panel renders on screen but local NSEvent monitors
-    /// (Enter, arrow keys, NSTrackingArea hover) never fire because they
-    /// require key-window status, while the global CGEventTap for Cmd+Tab
-    /// keeps working. Result: list cycles but selection cannot be committed.
-    ///
-    /// Retry the activation once if the panel is not key after 150 ms. Log
-    /// both outcomes so we can confirm whether this path is hit in real
-    /// reports.
-    private func scheduleKeyWindowVerification() {
-        keyWindowVerificationTask?.cancel()
-        keyWindowVerificationTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 150_000_000)
-            guard let self, !Task.isCancelled, self.panel.isVisible else { return }
-            if self.panel.isKeyWindow { return }
+    /// Takes key status back after a window action left the panel open, for
+    /// example a failed switch that had already activated the target app.
+    func takeFocus() {
+        guard panel.isVisible else { return }
+        makePanelKey()
+        keyWindowVerifier.schedule()
+    }
 
-            Logger.switcher.notice(
-                "Panel not key after show — retrying activation (likely accessory-activation stall after idle)"
-            )
-            NSApp.activate(ignoringOtherApps: true)
-            self.panel.makeKeyAndOrderFront(nil)
+    private func makePanelKey() {
+        NSApp.activate(ignoringOtherApps: true)
+        panel.makeKeyAndOrderFront(nil)
+    }
 
-            try? await Task.sleep(nanoseconds: 150_000_000)
-            guard !Task.isCancelled, self.panel.isVisible else { return }
-            if !self.panel.isKeyWindow {
-                Logger.switcher.notice(
-                    "Panel still not key after retry — local input (Enter, hover, click) may be lost until macOS reassigns key status"
-                )
-            }
-        }
+    /// Hands activation back when the panel closed without a switch. Does
+    /// nothing if another app is already active, or if the user was in a
+    /// SwitchBlade window such as settings; that window gets the keyboard back.
+    func returnFocus(to pid: pid_t) -> Bool {
+        guard NSApp.isActive, !openedFromOwnWindow,
+              let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else { return false }
+        let accepted = app.activate(options: [])
+        PerformanceDiagnostics.record("focus_return", fields: [
+            "pid": .int(Int(pid)), "accepted": .bool(accepted)
+        ])
+        return accepted
     }
 
     func hide() {
         let panelWasVisible = panel.isVisible
-        keyWindowVerificationTask?.cancel()
-        keyWindowVerificationTask = nil
+        keyWindowVerifier.cancel()
         let start = Date()
         let clickMonitorStart = Date()
         clickMonitor.stop()

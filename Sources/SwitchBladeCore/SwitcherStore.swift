@@ -67,6 +67,11 @@ final class SwitcherStore: ObservableObject {
 
     var onShow: (() -> Void)?
     var onHide: (() -> Void)?
+    /// A finished window action left the panel on screen; it needs the keyboard back.
+    var onPanelNeedsFocus: (() -> Void)?
+    /// The panel closed without a switch. Activates the given app if SwitchBlade
+    /// is still the active app without a window; returns whether it did.
+    var onReturnFocus: ((pid_t) -> Bool)?
     var onOpenSettings: (() -> Void)?
     var onOpenPermissionSettings: ((PermissionKind) -> Void)?
     var onPreparePanel: ((Int) -> Void)?
@@ -148,6 +153,27 @@ final class SwitcherStore: ObservableObject {
     /// `windowActionTask` while detached AX work still owns the lane, so the
     /// task handle alone cannot tell whether a new action would be accepted.
     private var isWindowActionLaneBusy = false
+    /// The panel may take key status only while no window action is running: a
+    /// switch in flight has already handed activation to its target.
+    var panelMayTakeFocus: Bool { isVisible && windowActionTask == nil && !isWindowActionLaneBusy }
+    /// Modifier release seen while a close was running; replayed when it ends.
+    private var releasedDuringClose = false
+    private var activeActionIsClose = false
+    /// Quit and hide send one request and then wait up to 2 s for its effect,
+    /// for example while the app asks about unsaved work. They never touch
+    /// window focus, so they run beside the window-action lane instead of
+    /// blocking navigation and later switches.
+    private struct AppRequest {
+        enum Kind: String { case quit, hide }
+        let id = UUID()
+        let kind: Kind
+        let pid: pid_t
+        let itemID: WindowItem.ID
+    }
+    private var pendingAppRequests: [AppRequest] = []
+    /// Apps that quit or were hidden while this panel was open. They must not
+    /// get focus back, and a scan from before a quit must not list them again.
+    private var departedApps: [pid_t: AppRequest.Kind] = [:]
     private struct DeferredCycle {
         let startedAt: UInt64
         var delta: Int
@@ -303,13 +329,11 @@ final class SwitcherStore: ObservableObject {
     /// Bumped by every open and selection; an outcome probe of an older
     /// selection is discarded rather than measuring a newer switch.
     private var activationOutcomeGeneration = 0
-    /// Position of the open's default selection (normally the previous
-    /// window, index 1). Until the user moves the selection, a membership
-    /// reconciliation keeps this *position*, not the stale row's ID: a newly
-    /// discovered frontmost window shifts every row down by one.
-    private var openDefaultSelectionIndex: Int?
     /// Keep the signed step until membership settles. With one visible row
-    /// both Tab and Shift-Tab initially resolve to zero.
+    /// both Tab and Shift-Tab initially resolve to zero. Until the user moves
+    /// the selection, a membership reconciliation re-applies this *step*, not
+    /// the stale row's ID: a newly discovered frontmost window shifts every
+    /// row down by one, a closed source window shifts them up.
     private var openingCycleDelta: Int?
     private var selectionMovedSinceOpen = false
     private var activationOutcomeProbeTask: Task<Void, Never>?
@@ -435,16 +459,23 @@ final class SwitcherStore: ObservableObject {
     /// plumbing doesn't have to be exercised under XCTest.
     func handleAppActivation(pid: pid_t) {
         startFocusDiagnosticSamplingIfNeeded()
-        appActivationSequence &+= 1
-        recentAppActivations.append((appActivationSequence, pid))
-        if recentAppActivations.count > 32 { recentAppActivations.removeFirst() }
         let pendingSelfActivation = recordObservedActivationIfNeeded(pid: pid)
+        // Our own focus return can be reported after the next switch started.
+        // It is not a newer user choice and must not make that switch stale.
+        if pendingSelfActivation?.source != Self.focusReturnSource {
+            appActivationSequence &+= 1
+            recentAppActivations.append((appActivationSequence, pid))
+            if recentAppActivations.count > 32 { recentAppActivations.removeFirst() }
+        }
+        departedApps[pid] = nil
         if pid != switchBladePID, pid != activeActivationTargetPID, pendingSelfActivation == nil {
             activeActionIntent?.invalidate()
             previousSwitchIntentGeneration &+= 1
             let wasOpening = deferredOpening != nil
             discardDeferredCycle("external-activation")
-            if wasOpening { hide() }
+            // The app asked to quit came forward itself, normally to ask about
+            // unsaved work. It owns the keyboard now, so the panel must go.
+            if wasOpening || (isVisible && pendingAppRequests.contains { $0.pid == pid }) { hide() }
         }
         let externalWhileSwitching = pid != switchBladePID && isSwitching && pendingSelfActivation == nil
         let exactSelectionActivation = activeActivationTargetPID == pid && pendingSelfActivation?.windowID != nil
@@ -755,7 +786,8 @@ final class SwitcherStore: ObservableObject {
         windowFocusObserver?.cancelPendingFocusReads()
         startFocusDiagnosticSamplingIfNeeded()
         Logger.switcher.notice("requestCycle: enter isVisible=\(self.isVisible, privacy: .public) isSwitching=\(self.isSwitching, privacy: .public)")
-        if windowActionTask != nil || isWindowActionLaneBusy {
+        // A close leaves the panel open, so navigation there needs no waiting.
+        if windowActionTask != nil || isWindowActionLaneBusy, !(isVisible && activeActionIsClose) {
             deferCycle(forward ? 1 : -1, timestamp: eventTimestamp ?? deferredInputClock())
             return
         }
@@ -1154,6 +1186,7 @@ final class SwitcherStore: ObservableObject {
         let activator = self.activator
         let target = item.actionTarget
         _ = startWindowAction(
+            isClose: true,
             operation: { activator.close(target) },
             completion: { [weak self] succeeded in
                 guard let self else { return }
@@ -1168,52 +1201,82 @@ final class SwitcherStore: ObservableObject {
         )
     }
 
-    /// Quits the entire app of the selected window. The switcher hides; if
-    /// other windows of the same pid are also listed, they're removed too.
-    private func quitSelectedApp() {
-        guard let selected = selectedItem else { return }
-        let activator = self.activator
-        let target = selected.actionTarget
-        _ = startWindowAction(
-            operation: { activator.quit(target) },
-            completion: { [weak self] succeeded in
-                guard let self else { return }
-                guard succeeded else {
-                    Logger.switcher.notice(
-                        "Quit action failed id=\(selected.id, privacy: .public) pid=\(selected.pid, privacy: .public); keeping panel state"
-                    )
-                    return
-                }
-                self.items.removeAll { $0.pid == selected.pid }
-                self.mruTracker.dropAllRanks(
-                    forAppIdentity: selected.bundleIdentifier ?? selected.appName,
-                    bundleIdentifier: selected.bundleIdentifier
-                )
-                self.recordDisplayOrder(context: "quit")
-                self.items.isEmpty ? self.cancel() : self.hide()
-            }
-        )
-    }
+    /// Quits the entire app of the selected window. The switcher closes once
+    /// the app is gone, unless the user has already moved on to another row.
+    private func quitSelectedApp() { startAppRequest(.quit) }
 
     /// Hides all windows of the selected app, keeping the app running. The
     /// switcher closes; the items list is intact for the next cold open.
-    private func hideSelectedApp() {
-        guard let selected = selectedItem else { return }
+    private func hideSelectedApp() { startAppRequest(.hide) }
+
+    private func startAppRequest(_ kind: AppRequest.Kind) {
+        guard let selected = selectedItem, !pendingAppRequests.contains(where: { $0.pid == selected.pid }),
+              windowActionTask == nil, !isWindowActionLaneBusy else { return }
+        let request = AppRequest(kind: kind, pid: selected.pid, itemID: selected.id)
+        pendingAppRequests.append(request)
+        // Acting on a row is an explicit choice; a late scan must not move it.
+        selectionMovedSinceOpen = true
         let activator = self.activator
         let target = selected.actionTarget
-        _ = startWindowAction(
-            operation: { activator.hide(target) },
-            completion: { [weak self] succeeded in
-                guard let self else { return }
-                guard succeeded else {
-                    Logger.switcher.notice(
-                        "Hide action failed id=\(selected.id, privacy: .public) pid=\(selected.pid, privacy: .public); keeping panel visible"
-                    )
-                    return
+        Task { @MainActor [weak self] in
+            let succeeded = await Task.detached(priority: .userInitiated) {
+                switch kind {
+                case .quit: activator.quit(target)
+                case .hide: activator.hide(target)
                 }
-                self.hide()
-            }
+            }.value
+            self?.completeAppRequest(request, selected: selected, succeeded: succeeded)
+        }
+    }
+
+    private func completeAppRequest(_ request: AppRequest, selected: WindowItem, succeeded: Bool) {
+        // A panel dismissed since then no longer belongs to this request.
+        let ownsPanel = pendingAppRequests.contains { $0.id == request.id }
+            && selectedID == request.itemID && panelMayTakeFocus
+        pendingAppRequests.removeAll { $0.id == request.id }
+        guard succeeded else {
+            Logger.switcher.notice(
+                "App request failed kind=\(request.kind.rawValue, privacy: .public) id=\(selected.id, privacy: .public) pid=\(selected.pid, privacy: .public); keeping panel state"
+            )
+            return
+        }
+        if isSwitching { departedApps[request.pid] = request.kind }
+        guard request.kind == .quit else {
+            if ownsPanel { dismiss() }
+            return
+        }
+        mruTracker.dropAllRanks(
+            forAppIdentity: selected.bundleIdentifier ?? selected.appName,
+            bundleIdentifier: selected.bundleIdentifier
         )
+        cachedOpenItems.removeAll { $0.pid == request.pid }
+        let selectedIndex = items.firstIndex { $0.id == selectedID } ?? 0
+        items.removeAll { $0.pid == request.pid }
+        recordDisplayOrder(context: "quit")
+        guard isVisible else { return }
+        guard !ownsPanel, !items.isEmpty else {
+            dismiss()
+            return
+        }
+        // The user is already on another row, or in a newer open: keep the panel.
+        if !items.contains(where: { $0.id == selectedID }) {
+            selectedID = items[min(selectedIndex, items.count - 1)].id
+        }
+        if panelMayTakeFocus { scheduleMinimizedMerge() }
+    }
+
+    /// The configured modifier went up. Unlike Enter or a click, that is not a
+    /// request to switch to an app the user just told to quit or hide.
+    func handleModifierRelease() {
+        if isVisible, activeActionIsClose { releasedDuringClose = true }
+        if panelMayTakeFocus, deferredCycle == nil,
+           let request = pendingAppRequests.first(where: { $0.pid == selectedItem?.pid }) {
+            // A quit may still be refused, so that app can take focus; a hide not.
+            if request.kind == .hide { departedApps[request.pid] = .hide }
+            dismiss()
+            return
+        }
+        commitSelection()
     }
 
     func commitSelection() {
@@ -1278,9 +1341,33 @@ final class SwitcherStore: ObservableObject {
         if wasOpening || hiddenOpening { hide() }
     }
 
-    func cancel() {
-        hide()
+    /// `returningFocus` is false when the dismissing input itself picks the next
+    /// app, for example a click in another app's window.
+    func cancel(returningFocus: Bool = true) {
+        if returningFocus { dismiss() } else { hide() }
     }
+
+    /// Closes the panel without a switch. Showing it made SwitchBlade the active
+    /// app, and macOS does not take activation back when the panel goes away:
+    /// keystrokes would reach no window until the user activates something.
+    private func dismiss(cancelWindowAction: Bool = true, scheduleWarmups: Bool = true) {
+        let wasVisible = isVisible
+        let departed = departedApps
+        hide(cancelWindowAction: cancelWindowAction, scheduleWarmups: scheduleWarmups)
+        guard wasVisible, let onReturnFocus else { return }
+        // Without the source app, use the most recent app with a window here.
+        // Activating one that is only on another desktop would switch desktops.
+        let fallbacks = items.filter { !$0.isMinimized && !$0.isOffSpaceSibling && !$0.isApplicationFallback }
+        var seen: Set<pid_t> = [switchBladePID]
+        for pid in [currentAppPID].compactMap({ $0 }) + fallbacks.map(\.pid)
+        where departed[pid] == nil && seen.insert(pid).inserted && onReturnFocus(pid) {
+            // Our own request: its notification must not supersede a newer open.
+            _ = markActivationRequest(pid: pid, context: "dismiss", source: Self.focusReturnSource, windowID: nil)
+            return
+        }
+    }
+
+    private static let focusReturnSource = "focus-return"
 
     func openSettings() {
         hide()
@@ -1736,6 +1823,7 @@ final class SwitcherStore: ObservableObject {
     @discardableResult
     private func startWindowAction<Result: Sendable>(
         activationTargetPID: pid_t? = nil,
+        isClose: Bool = false,
         onRefused: (@MainActor () -> Void)? = nil,
         operation: @escaping @Sendable () -> Result,
         completion: @escaping @MainActor (Result) -> Void
@@ -1748,6 +1836,8 @@ final class SwitcherStore: ObservableObject {
         let actionID = UUID()
         windowActionID = actionID
         isWindowActionLaneBusy = true
+        activeActionIsClose = isClose
+        releasedDuringClose = false
         activeActivationTargetPID = activationTargetPID
         let intent = WindowActionIntent()
         activeActionIntent = intent
@@ -1760,6 +1850,7 @@ final class SwitcherStore: ObservableObject {
             // The lane is free once detached work returns, even when hide()
             // already cancelled and detached this caller task.
             self.isWindowActionLaneBusy = false
+            self.activeActionIsClose = false
             self.activeActivationTargetPID = nil
             self.activeActionIntent = nil
             if self.windowActionID == actionID {
@@ -1775,7 +1866,7 @@ final class SwitcherStore: ObservableObject {
                     PerformanceDiagnostics.record("window_action_superseded", fields: ["result": .string("superseded")])
                 }
                 // Supersession is cancellation, never failed-action recovery.
-                if self.isSwitching { self.hide(cancelWindowAction: false, scheduleWarmups: false) }
+                if self.isSwitching { self.dismiss(cancelWindowAction: false, scheduleWarmups: false) }
                 self.resumeDeferredCycle(.unverified)
                 return
             }
@@ -1785,11 +1876,27 @@ final class SwitcherStore: ObservableObject {
                 self.resumeDeferredCycle(.recovery)
                 return
             }
+            let wasVisible = self.isVisible
             completion(result)
             let failed = (result as? WindowActivationResult) == .failed || (result as? Bool) == false
             self.resumeDeferredCycle(failed ? .recovery : .success)
+            if wasVisible { self.settlePanelAfterAction() }
         }
         return true
+    }
+
+    /// The action ended with the panel still open. A release that arrived during
+    /// a close now does what it would have done after it; otherwise the panel
+    /// takes the keyboard back from whatever the action activated.
+    private func settlePanelAfterAction() {
+        let released = releasedDuringClose
+        releasedDuringClose = false
+        guard panelMayTakeFocus else { return }
+        if released, !deferredModifierFlags().contains(SwitchBladeSettings.shared.modifier.cgFlag) {
+            commitSelection()
+        } else {
+            onPanelNeedsFocus?()
+        }
     }
 
     private func completeSelectionAction(
@@ -2139,7 +2246,29 @@ final class SwitcherStore: ObservableObject {
     }
 
     private func defaultSelectedID(in orderedItems: [WindowItem]) -> WindowItem.ID? {
-        orderedItems.indices.contains(1) ? orderedItems[1].id : orderedItems.first?.id
+        orderedItems.isEmpty ? nil : orderedItems[openingIndex(for: 1, in: orderedItems)].id
+    }
+
+    /// Row that a signed opening step lands on. Normally row 0 is the window the
+    /// user is in. The front app can also be without a listed window (its last
+    /// one was just closed, Finder on the desktop, an app excluded in settings)
+    /// or have only an old minimized one further down. Row 0 is then already the
+    /// previous window and takes the first step.
+    private func openingIndex(for delta: Int, in rows: [WindowItem]) -> Int {
+        let sourceLeads = currentAppPID.map { pid in
+            pid == switchBladePID || rows.first.map { $0.isFrontmostApp || $0.pid == pid } ?? true
+        } ?? true
+        return cycleIndex(delta > 0 && !sourceLeads ? delta - 1 : delta, count: rows.count)
+    }
+
+    /// A scan that starts after the panel took activation sees SwitchBlade as
+    /// the frontmost app and flags no row. Restore the flag from tracked app
+    /// history; without it ordering falls back to guessing the first row.
+    private func flaggingSourceApp(_ snapshot: [WindowItem]) -> [WindowItem] {
+        guard let currentAppPID, !snapshot.contains(where: \.isFrontmostApp) else { return snapshot }
+        return snapshot.map {
+            $0.pid == currentAppPID && !$0.isOffSpaceSibling ? $0.withFrontmostState(true) : $0
+        }
     }
 
     private func pendingOpenSelectedID(in orderedItems: [WindowItem]) -> WindowItem.ID? {
@@ -2151,8 +2280,7 @@ final class SwitcherStore: ObservableObject {
             return defaultSelectedID(in: orderedItems)
         }
 
-        let count = orderedItems.count
-        return orderedItems[cycleIndex(pendingOpenCycleDelta, count: count)].id
+        return orderedItems[openingIndex(for: pendingOpenCycleDelta, in: orderedItems)].id
     }
 
     private func cycleIndex(_ delta: Int, count: Int) -> Int {
@@ -2240,6 +2368,9 @@ final class SwitcherStore: ObservableObject {
         scheduleWarmups: Bool = true
     ) {
         failedActivationID = nil
+        pendingAppRequests.removeAll()
+        departedApps.removeAll()
+        releasedDuringClose = false
         if cancelWindowAction {
             activeActionIntent?.invalidate()
             previousSwitchIntentGeneration &+= 1
@@ -2297,7 +2428,7 @@ final class SwitcherStore: ObservableObject {
         // Cache membership can still be usable after a focused-window upgrade
         // changes MRU. Re-rank before selecting/showing, without another scan.
         let rankedItems = orderItems(mruTracker.orderedForDisplay(
-            from: orderedItems, context: "open:\(source)"
+            from: flaggingSourceApp(orderedItems), context: "open:\(source)"
         ))
         var displayOrderedItems = updateCachedItems
             ? updateCachedOpenItems(rankedItems)
@@ -2379,7 +2510,6 @@ final class SwitcherStore: ObservableObject {
         // Preselect the second item so a tap-Cmd+Tab+release toggles between
         // the two most-recent windows. With only one item, select that.
         applyDisplayItems(hydratedItems, selectedID: preselectedID)
-        openDefaultSelectionIndex = displayOrderedItems.firstIndex { $0.id == preselectedID }
         selectionMovedSinceOpen = false
         logOpenOrdering(source: source, orderedItems: displayOrderedItems, selectedID: selectedID)
 
@@ -2497,9 +2627,11 @@ final class SwitcherStore: ObservableObject {
             }
 
             let snapshotStart = Date()
-            let visibleSnapshot = await self.snapshotVisibleOnlyOffMain(
+            let scannedItems = await self.snapshotVisibleOnlyOffMain(
                 priority: .userInitiated, minimumStartUptime: minimumStart
             )
+            // The scan can predate a quit that has completed since.
+            let visibleSnapshot = scannedItems.filter { self.departedApps[$0.pid] != .quit }
             let snapshotMs = Date().timeIntervalSince(snapshotStart) * 1000
 
             guard !Task.isCancelled, self.openDiagnosticID == openID,
@@ -2520,7 +2652,7 @@ final class SwitcherStore: ObservableObject {
 
             let orderStart = Date()
             self.rememberFrontmostWindowFocusIfNeeded(in: visibleSnapshot)
-            let orderedItems = self.orderItems(self.mruTracker.orderedForDisplay(from: visibleSnapshot, context: "stale-heal", snapshotDiagnosticID: self.lastReturnedSnapshotDiagnosticID))
+            let orderedItems = self.orderItems(self.mruTracker.orderedForDisplay(from: self.flaggingSourceApp(visibleSnapshot), context: "stale-heal", snapshotDiagnosticID: self.lastReturnedSnapshotDiagnosticID))
             let orderMs = Date().timeIntervalSince(orderStart) * 1000
             let cacheItems = self.updateCachedOpenItems(orderedItems)
 
@@ -2603,12 +2735,12 @@ final class SwitcherStore: ObservableObject {
         t.disablesAnimations = true
         withTransaction(t) {
             items = hydratedItems
-            if !selectionMovedSinceOpen, let index = openDefaultSelectionIndex, !hydratedItems.isEmpty {
-                selectedID = hydratedItems[min(index, hydratedItems.count - 1)].id
+            if !selectionMovedSinceOpen, !hydratedItems.isEmpty {
+                selectedID = hydratedItems[openingIndex(for: openingCycleDelta ?? 1, in: hydratedItems)].id
             } else if let previousSelectedID, hydratedItems.contains(where: { $0.id == previousSelectedID }) {
                 selectedID = previousSelectedID
             } else {
-                selectedID = hydratedItems.indices.contains(1) ? hydratedItems[1].id : hydratedItems.first?.id
+                selectedID = defaultSelectedID(in: hydratedItems)
             }
         }
 
@@ -3723,7 +3855,7 @@ final class SwitcherStore: ObservableObject {
         items = orderedItems
         // A late off-Space row may fill the intended slot after a partial
         // first paint. Never redirect an explicit choice or a pending action.
-        let index = cycleIndex(openingCycleDelta ?? 1, count: orderedItems.count)
+        let index = openingIndex(for: openingCycleDelta ?? 1, in: orderedItems)
         if !selectionMovedSinceOpen, windowActionID == nil,
            orderedItems[index].isApplicationFallback,
            !previousFallbackIDs.contains(orderedItems[index].id) {
@@ -3777,8 +3909,8 @@ final class SwitcherStore: ObservableObject {
         }
 
         let currentIndex = items.firstIndex(where: { $0.id == selectedID }) ?? 0
-        let nextIndex = (currentIndex + delta + items.count) % items.count
-        selectedID = items[nextIndex].id
+        // Several deferred presses arrive as one step longer than the list.
+        selectedID = items[cycleIndex(currentIndex + delta, count: items.count)].id
         selectionMovedSinceOpen = true
     }
 }
